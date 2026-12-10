@@ -125,6 +125,8 @@ data class UiState(
     val repeatOne: Boolean = false,
     /** 랜덤 — SHUFFLE 버튼 LED */
     val shuffle: Boolean = false,
+    /** 재생 방식 — S 셔플, A 전체 반복, O 한 번만(ONE WAY) */
+    val mode: String = "A",
     /** 끊김 기록 창이 열렸는지 (MADE IN HSH·카운터를 길게 누르면) */
     val logOpen: Boolean = false,
     /** 내 테이프 탭 — "" 이면 전체, 아니면 A~G */
@@ -1092,8 +1094,9 @@ private fun TapeRow(
                 else Brush.verticalGradient(listOf(Color(0xFF1B1A18), Color(0xFF141312)))
             )
             .border(
-                1.dp,
-                if (selected) Palette.amber.copy(alpha = 0.55f) else Color(0xFF0A0A0A),
+                // 고른(듣는) 곡 — 잘 보이게 굵고 진한 주황 테두리
+                if (selected) 3.dp else 1.dp,
+                if (selected) Palette.amber else Color(0xFF0A0A0A),
                 RoundedCornerShape(4.dp),
             )
             .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) { onTap() },

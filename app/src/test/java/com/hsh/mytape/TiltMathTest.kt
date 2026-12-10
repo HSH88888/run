@@ -84,6 +84,8 @@ class TiltMathTest {
         assertEquals(0f, TiltMath.shaped(-0.6f), 0f)
         assertTrue(TiltMath.shaped(3f) > 0.09f)
         assertEquals(1f, TiltMath.shaped(TiltMath.FULL_DEG), 0.0001f)
+        // 손목 22° → 데크 11° (약 0.5배) — 최대 기울기가 과하지 않은지
+        assertEquals(11f, Tilt3DLook.MAX_DEG, 0.0001f)
         assertEquals(-1f, TiltMath.shaped(-90f), 0.0001f)
         assertEquals(0f, TiltMath.shaped(0f), 0f)
     }

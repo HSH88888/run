@@ -55,11 +55,10 @@ pub struct Deck {
     repeat: bool,
     /// 숫자판에 남은 시간을 보이는지 (숫자판을 누르면 바뀜, 카운터 불이 꺼진다)
     remain: bool,
-    /// PORTRAIT LOCK — 길쭉한 화면(폰·폴드 접은 화면)용, 넓은 화면(폴드 펼친 화면·태블릿)용 따로
-    lock_long: bool,
-    lock_square: bool,
-    /// 지금 화면이 길쭉한지 (layout 사건 때 비율로 판단)
-    screen_long: bool,
+    /// 재생 방식 ONE WAY — 차례대로 끝까지 듣고 멈춤 (shuffle 과 함께 세 가지: SHUFFLE / REPEAT ALL / ONE WAY)
+    once: bool,
+    /// 낯선 영상(유튜브 자동재생)을 처리한 때 — 바로 다시 처리하지 않게
+    foreign_at: i64,
     /// 이번 곡 길이를 앱에 알렸는지 (곡마다 한 번)
     dur_told: bool,
     /// 랜덤 (SHUFFLE 버튼) — 다음 곡을 아직 안 들은 곡 중에서 무작위로
@@ -118,7 +117,7 @@ fn ids(s: Option<&&str>) -> Vec<String> {
 impl Deck {
     pub fn new() -> Self {
         // 길쭉한 화면은 처음엔 세로 고정, 넓은 화면은 돌아감
-        Deck { tz_offset_min: 9 * 60, bg_play: true, lock_long: true, ..Default::default() }
+        Deck { tz_offset_min: 9 * 60, bg_play: true, ..Default::default() }
     }
 
     /// 사건 하나를 받아 할 일을 돌려준다
@@ -148,9 +147,9 @@ impl Deck {
                 if parts.len() >= 10 {
                     self.remain = flag(parts.get(8));
                 }
-                if parts.len() >= 12 {
-                    self.lock_long = flag(parts.get(9));
-                    self.lock_square = flag(parts.get(10));
+                // 재생 방식 S(셔플)·A(전체 반복)·O(ONE WAY)
+                if parts.len() >= 11 {
+                    self.set_mode(parts.get(9).map(|v| v.trim()).unwrap_or("A"));
                 }
                 self.rng = (now as u64) | 1;
             }
@@ -275,9 +274,9 @@ impl Deck {
                 let h = num(parts.get(2)) as f32;
                 let l = crate::layout::choose(w, h);
                 out.push("LAYOUT", &l.encode());
-                // 길쭉한 화면인지는 비율로 — 그 화면 종류의 PORTRAIT LOCK 을 따른다
-                self.screen_long = !crate::layout::allow_rotate(w, h);
-                out.push("ROTATE", if self.locked() { "0" } else { "1" });
+                // 화면 종류 — 길쭉한 화면(폰·폴드 앞면)인지 넓은 화면(폴드 안쪽·태블릿)인지 비율로 판단.
+                // 세로 고정 여부는 앱이 화면 종류마다 따로 기억해 둔 값을 쓴다
+                out.push("KIND", if crate::layout::allow_rotate(w, h) { "wide" } else { "long" });
             }
             // poll \t 위치ms \t 길이ms \t 재생중 \t 영상있음 \t 광고 \t now
             "poll" => self.poll(&parts, now, &mut out),
@@ -338,16 +337,32 @@ impl Deck {
                 self.note(now, if self.repeat { "한 곡 반복 켬" } else { "한 곡 반복 끔" });
             }
             // shuffle — SHUFFLE 버튼: 랜덤 켜고 끄기
-            // plock — PORTRAIT LOCK 건반: 지금 화면 종류의 세로 고정 켜고 끄기
-            "plock" => {
-                if self.screen_long {
-                    self.lock_long = !self.lock_long;
-                } else {
-                    self.lock_square = !self.lock_square;
+            // mode — 재생 방식 건반: SHUFFLE → REPEAT ALL → ONE WAY → SHUFFLE …
+            "mode" => {
+                let next = match self.mode() {
+                    "S" => "A",
+                    "A" => "O",
+                    _ => "S",
+                };
+                self.set_mode(next);
+                self.history.clear();
+                out.push("MODE", next);
+                self.note(now, match next {
+                    "S" => "재생 방식: 셔플",
+                    "A" => "재생 방식: 전체 반복",
+                    _ => "재생 방식: 한 번만 (끝나면 멈춤)",
+                });
+            }
+            // foreign \t 영상id \t now — 재생기에 내가 꽂지 않은 영상이 걸렸다 (유튜브 자동재생)
+            "foreign" => {
+                let id = parts.get(1).map(|v| v.trim().to_string()).unwrap_or_default();
+                if self.loaded && now - self.foreign_at > 4_000 {
+                    self.foreign_at = now;
+                    self.note(now, &format!("유튜브가 다른 영상({id})을 틀어서 되돌림"));
+                    if let Some(cur) = self.current.clone() {
+                        self.finish_song(&cur, now, true, &mut out);
+                    }
                 }
-                out.push("PLOCK", &format!("{}\t{}", self.lock_long as u8, self.lock_square as u8));
-                out.push("ROTATE", if self.locked() { "0" } else { "1" });
-                self.note(now, if self.locked() { "세로 고정" } else { "세로 고정 풀림 — 기울이면 돌아감" });
             }
             "shuffle" => {
                 self.shuffle = !self.shuffle;
@@ -462,15 +477,76 @@ impl Deck {
                 self.remain as u8,
                 // 숫자판에 보일 시간 — 남은 시간이면 곡 길이에서 뺀다 (길이를 모르면 지난 시간)
                 if self.remain && self.dur > 0 { (self.dur - counter).max(0) } else { counter },
-                self.locked() as u8,
+                self.mode(),
             ),
         );
         out.lines.join("\n")
     }
 
-    /// 지금 화면에서 세로 고정인지
-    fn locked(&self) -> bool {
-        if self.screen_long { self.lock_long } else { self.lock_square }
+    /// 재생 방식 글자 — S 셔플, A 전체 반복, O 한 번만
+    fn mode(&self) -> &'static str {
+        if self.shuffle {
+            "S"
+        } else if self.once {
+            "O"
+        } else {
+            "A"
+        }
+    }
+
+    fn set_mode(&mut self, m: &str) {
+        self.shuffle = m == "S";
+        self.once = m == "O";
+    }
+
+    /// 곡 하나가 끝났다 — 재생 방식대로 다음 곡 / 처음부터 / 멈춤.
+    /// reload: 유튜브가 다른 영상으로 넘어가 버린 때라 같은 곡도 다시 실어야 한다
+    fn finish_song(&mut self, current: &str, now: i64, reload: bool, out: &mut Out) {
+        if self.repeat {
+            self.note(now, "한 곡 반복 — 처음부터 다시");
+            if reload {
+                self.load(current, now, out);
+            } else {
+                self.restart(out);
+            }
+            return;
+        }
+        // ONE WAY: 목록 끝(또는 한 장뿐)이면 멈춘다
+        if self.once {
+            let last = self.queue.last().map(|x| x == current).unwrap_or(true);
+            if last || self.queue.len() <= 1 {
+                self.note(now, "ONE WAY — 목록 끝, 멈춤");
+                if reload {
+                    // 내 곡을 다시 걸어 두되 틀지는 않는다
+                    out.push("CUE", current);
+                    self.last_pos = 0;
+                    self.dur_told = true;
+                }
+                self.set_want(false, now, out);
+                return;
+            }
+        }
+        match self.pick_next(current) {
+            Some(next) if next == current => {
+                self.note(now, "한 장뿐 — 처음부터 다시");
+                if reload {
+                    self.load(current, now, out);
+                } else {
+                    out.push("SEEKTO", "0");
+                    out.push("JS", "play");
+                    self.pos = 0;
+                    self.counter_base = 0;
+                }
+            }
+            Some(next) => {
+                self.note(now, if self.shuffle { "랜덤 다음 곡으로" } else { "다음 곡으로" });
+                self.advance(current, &next, now, out);
+            }
+            None => {
+                self.note(now, "다음 곡 없음 — 멈춤");
+                self.set_want(false, now, out);
+            }
+        }
     }
 
     fn load(&mut self, id: &str, now: i64, out: &mut Out) {
@@ -688,28 +764,7 @@ impl Deck {
             Some(c) => c,
             None => return,
         };
-        if self.repeat {
-            self.note(now, "한 곡 반복 — 처음부터 다시");
-            self.restart(out);
-            return;
-        }
-        match self.pick_next(&current) {
-            Some(next) if next == current => {
-                self.note(now, "한 장뿐 — 처음부터 다시");
-                out.push("SEEKTO", "0");
-                out.push("JS", "play");
-                self.pos = 0;
-                self.counter_base = 0;
-            }
-            Some(next) => {
-                self.note(now, if self.shuffle { "랜덤 다음 곡으로" } else { "다음 곡으로" });
-                self.advance(&current, &next, now, out);
-            }
-            None => {
-                self.note(now, "다음 곡 없음 — 멈춤");
-                self.set_want(false, now, out);
-            }
-        }
+        self.finish_song(&current, now, false, out);
     }
 
     fn note(&mut self, now: i64, text: &str) {
@@ -1042,23 +1097,49 @@ mod tests {
     }
 
     #[test]
-    fn portrait_lock_is_kept_per_screen_kind() {
+    fn screen_kind_by_ratio() {
         let mut d = Deck::new();
-        // 폰(길쭉함): 처음엔 고정
         let out = d.handle(&format!("layout\t411\t915\t{T0}"));
-        assert!(out.lines().any(|l| l == "ROTATE\t0"), "{out}");
-        assert_eq!(state(&out)[16], "1");
-        // 폴드 펼침(넓음): 처음엔 돌아감
+        assert!(out.lines().any(|l| l == "KIND\tlong"), "{out}");
         let out = d.handle(&format!("layout\t750\t832\t{T0}"));
-        assert!(out.lines().any(|l| l == "ROTATE\t1"), "{out}");
-        // 펼친 화면에서 고정을 켠다
-        let out = d.handle(&format!("plock\t{T0}"));
-        assert!(out.lines().any(|l| l == "ROTATE\t0"));
-        assert!(out.lines().any(|l| l == "PLOCK\t1\t1"), "{out}");
-        // 접은 화면은 자기 설정(고정) 그대로, 풀면 접은 화면만 풀린다
-        d.handle(&format!("layout\t411\t915\t{T0}"));
-        let out = d.handle(&format!("plock\t{T0}"));
-        assert!(out.lines().any(|l| l == "PLOCK\t0\t1"), "{out}");
+        assert!(out.lines().any(|l| l == "KIND\twide"), "{out}");
+    }
+
+    #[test]
+    fn mode_cycles_shuffle_all_once() {
+        let mut d = Deck::new();
+        let out = d.handle(&format!("mode\t{T0}"));
+        assert!(out.lines().any(|l| l == "MODE\tO"), "처음 A → O: {out}");
+        assert_eq!(state(&out)[16], "O");
+        let out = d.handle(&format!("mode\t{T0}"));
+        assert!(out.lines().any(|l| l == "MODE\tS"));
+        assert_eq!(state(&out)[11], "1", "셔플 켜짐");
+        let out = d.handle(&format!("mode\t{T0}"));
+        assert!(out.lines().any(|l| l == "MODE\tA"));
+    }
+
+    #[test]
+    fn one_way_stops_at_list_end() {
+        let mut d = Deck::new();
+        d.handle(&format!("init\t540\t0\t1\t0\t0\t0\tA\t0\tO\t{T0}"));
+        d.handle(&format!("play\tB\tA,B\t{T0}"));
+        d.handle(&format!("poll\t199000\t200000\t1\t1\t0\t{}", T0 + 60_000));
+        let out = d.handle(&format!("ended\t{}", T0 + 61_000));
+        assert!(!out.contains("LOAD"), "마지막 곡 뒤엔 멈춤: {out}");
+        assert_eq!(state(&out)[4], "0", "듣기 멈춤");
+    }
+
+    #[test]
+    fn foreign_video_brings_back_my_tape() {
+        let mut d = Deck::new();
+        d.handle(&format!("play\tX\tX\t{T0}"));
+        d.handle(&format!("poll\t5000\t200000\t1\t1\t0\t{}", T0 + 5000));
+        // 한 장뿐 + 전체 반복 → 내 곡을 다시 싣는다
+        let out = d.handle(&format!("foreign\tZZZ\t{}", T0 + 210_000));
+        assert!(out.lines().any(|l| l == "LOAD\tX"), "{out}");
+        // 곧바로 또 와도 한 번만
+        let out = d.handle(&format!("foreign\tZZZ\t{}", T0 + 211_000));
+        assert!(!out.contains("LOAD"), "{out}");
     }
 
     #[test]

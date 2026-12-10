@@ -32,10 +32,8 @@ class DeckFaceTest {
         repeatOne = true,
         bgPlay = true,
         fullScreen = false,
-        shuffle = false,
+        mode = "A",
         portraitLock = true,
-        tiltOn = true,
-        tiltReady = true,
         cursor = false,
         pressed = Target.PLAY,
         litPlay = true,
@@ -73,6 +71,35 @@ class DeckFaceTest {
         assertTrue("제목 글자가 구워져야 한다 ($changed)", changed > 500)
     }
 
+    /** 플립 시계 중간 프레임 — 01:39 에서 01:40 으로 반쯤 넘어가는 모습을 구워 남긴다 */
+    @Test
+    fun bakesMidFlipCounter() {
+        val ctx = org.robolectric.RuntimeEnvironment.getApplication()
+        val face = DeckFace(ctx)
+        assertTrue(face.draw(spec().copy(counter = "0139", flipPrev = "0139", flipT = 1f)))
+        // GL 스레드가 한 장을 다 올린 뒤라고 치고 (그래야 다음 프레임이 부분 갱신이 된다)
+        face.dirty.clear()
+        val dir = outDir()
+        FileOutputStream(File(dir, "face-flip-0.png")).use { fos ->
+            face.bitmap.compress(Bitmap.CompressFormat.PNG, 100, fos)
+        }
+        // 숫자가 0→1 로 바뀌는 순간, 진행도 0.35 (위 판이 반쯤 접힘)
+        assertTrue(face.draw(spec().copy(counter = "0140", flipPrev = "0139", flipT = 0.35f)))
+        FileOutputStream(File(dir, "face-flip.png")).use { fos ->
+            face.bitmap.compress(Bitmap.CompressFormat.PNG, 100, fos)
+        }
+        // 0.72 (아래 판이 내려와 붙는 중)
+        assertTrue(face.draw(spec().copy(counter = "0140", flipPrev = "0139", flipT = 0.72f)))
+        FileOutputStream(File(dir, "face-flip-2.png")).use { fos ->
+            face.bitmap.compress(Bitmap.CompressFormat.PNG, 100, fos)
+        }
+        // 마지막 칸(분)만 바뀌었으니 그 칸만 다시 구워야 한다 — 부분 갱신 범위가 카운터 칸 안인지
+        assertTrue(face.dirty.pending)
+        assertTrue("부분 갱신: ${face.dirty.full} ${face.dirty.rect}", !face.dirty.full)
+        val r = face.dirty.rect
+        assertTrue("카운터 칸만: $r", r.left >= 330 && r.right <= 612 && r.top >= 1020 && r.bottom <= 1112)
+    }
+
     @Test
     fun bakesOtherStates() {
         val ctx = org.robolectric.RuntimeEnvironment.getApplication()
@@ -85,7 +112,7 @@ class DeckFaceTest {
             ),
             "face-listening" to spec().copy(
                 listening = true, searching = true, query = "", playing = false, litPlay = false,
-                repeatOne = false, portraitLock = false, pressed = Target.MIC, title = "MY TAPE",
+                repeatOne = false, portraitLock = false, pressed = Target.MIC, title = "MY TAPE", mode = "S",
             ),
         )
         for ((name, s) in states) {

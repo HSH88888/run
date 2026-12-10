@@ -15,6 +15,12 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
+import androidx.window.layout.FoldingFeature
+import androidx.window.layout.WindowInfoTracker
+import kotlinx.coroutines.launch
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.size
@@ -67,6 +73,18 @@ class MainActivity : ComponentActivity(), TapeController.Host {
             onStart = { tapes.listenStart() },
             onNothing = { tapes.listenEnd(found = false) },
         )
+
+        // 폴드 앞면/안쪽 — 접힘선(FoldingFeature)이 보이면 안쪽 화면. 접고 펼 때마다 다시 알려 준다
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.STARTED) {
+                WindowInfoTracker.getOrCreate(this@MainActivity)
+                    .windowLayoutInfo(this@MainActivity)
+                    .collect { info ->
+                        val inner = info.displayFeatures.any { it is FoldingFeature }
+                        tapes.onFoldScreen(inner)
+                    }
+            }
+        }
 
         setContent {
             MyTapeTheme {

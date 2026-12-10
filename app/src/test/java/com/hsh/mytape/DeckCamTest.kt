@@ -8,7 +8,7 @@ import org.junit.Test
  * 3D 데크의 카메라·터치 정렬 시험.
  *
  * 이 시험의 핵심은 **GL 이 그리는 행렬과 터치 역투영이 같은 행렬**이라는 것,
- * 그리고 데크를 ±20° 기울여도 버튼·검색창이 화면에서 옮겨 간 자리를 그대로 눌러도
+ * 그리고 데크를 ±11° 기울여도 버튼·검색창이 화면에서 옮겨 간 자리를 그대로 눌러도
  * 같은 자리로 되돌아온다는 것이다 (글자·버튼이 본체와 한 덩어리로 돌기 때문에).
  */
 class DeckCamTest {
@@ -16,7 +16,7 @@ class DeckCamTest {
     private val w = 941f
     private val h = 1672f
 
-    /** 0° 에서는 사진이 화면을 정확히 채운다 — 글자와 본체가 1픽셀도 어긋나지 않는 기준 */
+    /** 0° 에서는 사진이 화면을 ZOOM 배로 채운다 — 글자와 본체가 1픽셀도 어긋나지 않는 기준 */
     @Test
     fun frontAtZeroFillsView() {
         val pts = listOf(
@@ -26,15 +26,18 @@ class DeckCamTest {
         )
         for ((px, py) in pts) {
             val s = DeckCam.project(px, py, 0f, 0f, w, h)
-            assertEquals("x of $px,$py", px, s[0], 0.01f)
-            assertEquals("y of $px,$py", py, s[1], 0.01f)
+            // 가운데를 기준으로 ZOOM 만큼 커진다 (기울여도 바깥에 빈 틈이 안 생기게)
+            val ex = (px - w / 2f) * DeckCam.ZOOM + w / 2f
+            val ey = (py - h / 2f) * DeckCam.ZOOM + h / 2f
+            assertEquals("x of $px,$py", ex, s[0], 0.01f)
+            assertEquals("y of $px,$py", ey, s[1], 0.01f)
         }
     }
 
     /** 기울인 화면의 점을 사진 좌표로 되돌리면 원래 자리 (투영↔역투영 왕복) */
     @Test
     fun roundTripAtEveryTilt() {
-        val spots = listOf(TITLE, SEARCH_TEXT, MIC, REPEAT_BTN, KEY_BG, KEY_PL, COUNTER_WINDOW, TILT_BADGE)
+        val spots = listOf(TITLE, SEARCH_TEXT, MIC, REPEAT_BTN, KEY_BG, KEY_PL, COUNTER_WINDOW, MADE_IN)
         val centers = spots.map { it.x + it.w / 2f to it.y + it.h / 2f } +
             KEY_SPOTS.map { it.key.x + it.key.w / 2f to it.key.y + it.key.h / 2f } +
             listOf(0f to 0f, w to 0f, 0f to h, w to h)
@@ -85,7 +88,7 @@ class DeckCamTest {
             Target.MIC to MIC,
             Target.REPEAT to REPEAT_BTN,
             Target.TOP_PL to KEY_PL,
-            Target.BADGE to TILT_BADGE,
+            Target.LOG to MADE_IN,
             Target.COUNTER to COUNTER_WINDOW,
         )
         for (pitch in floatArrayOf(-1f, -0.6f, 0f, 0.6f, 1f)) {

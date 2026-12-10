@@ -38,8 +38,6 @@ internal val KEY_PL = Spot(694.75f, 38f, 191.25f, 76f)
 internal val TOP_KEYS = listOf(KEY_BG, KEY_FS, KEY_SH, KEY_PL)
 internal const val TOP_KEY_TEXT = 13.75f
 internal val MADE_IN = Spot(736f, 1566f, 170f, 56f)
-// 3D 배지 — 아래쪽 빈 금속 자리(오렌지 줄 아래, MADE IN HSH 왼쪽). 손가락으로 누르기 좋은 크기
-internal val TILT_BADGE = Spot(360f, 1512f, 230f, 96f)
 internal val COUNTER_WINDOW = Spot(340f, 1032f, 262f, 72f)
 internal val LED = Offset(135f, 1066f)
 internal val COUNTER_CELLS = listOf(349f to 397f, 404f to 452f, 483f to 532f, 537f to 586f)
@@ -93,7 +91,7 @@ enum class Target {
     PREV, PLAY, PAUSE, STOP, NEXT,         // 재생 건반 5개
     TOP_BG, TOP_FS, TOP_SH, TOP_PL,        // 위 건반 4개
     SEARCH, SEARCH_ICON, CLEAR, MIC,
-    REPEAT, COUNTER, LOG, BADGE,
+    REPEAT, COUNTER, LOG,
 }
 
 /**
@@ -110,7 +108,6 @@ internal fun targetAt(px: Float, py: Float, queryNonEmpty: Boolean): Target? {
             KeyId.FF -> Target.NEXT
         }
     }
-    if (TILT_BADGE.has(px, py)) return Target.BADGE
     if (queryNonEmpty && CLEAR_X.has(px, py)) return Target.CLEAR
     if (MIC.has(px, py)) return Target.MIC
     if (SEARCH_ICON.has(px, py)) return Target.SEARCH_ICON
@@ -135,11 +132,15 @@ internal fun targetAt(px: Float, py: Float, queryNonEmpty: Boolean): Target? {
 internal object DeckCam {
     const val CAMERA_Z = 3620f
     const val VIEW_DEG = 26f
-    const val MAX_DEG = 20f
+    /** 데크가 도는 최대 각 — 손목 22° 에 11° (약 0.5배, 묵직하게) */
+    const val MAX_DEG = 11f
+    /** 데크를 화면보다 살짝 크게 (기울여도 바깥에 빈 틈이 안 생기게) */
+    const val ZOOM = 1.045f
     const val NEAR = 100f
     const val FAR = 20000f
     // tan(반 화각) — 거리 3620 에서 화면 높이가 정확히 1672 가 되는 값 (26.0086°, 26° 와 같은 뜻)
-    private const val TAN_HALF = PHOTO_H / (2f * CAMERA_Z)
+    // ZOOM 만큼 확대해 0° 에서도 가장자리가 화면 밖으로 조금 넘친다 — 기울여도 검은 틈이 안 보인다
+    private const val TAN_HALF = PHOTO_H / (2f * CAMERA_Z) / ZOOM
 
     private fun rad(deg: Float) = (deg * Math.PI / 180.0).toFloat()
 

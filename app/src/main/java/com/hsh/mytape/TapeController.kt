@@ -64,8 +64,14 @@ class TapeController private constructor(private val app: Context) {
     /** ★ 빼기 애니메이션 예약 (곡마다) — 다시 누르면 취소 */
     private val fadeJobs = HashMap<String, List<Runnable>>()
 
-    /** 화면 크기를 한 번이라도 재서 Rust 가 화면 종류를 알게 됐는지 (그 전엔 회전을 건드리지 않는다) */
-    private var layoutSeen = false
+    /**
+     * 지금 화면 (null = 아직 모름) — true 앞면(폴드 접은 화면·일반 폰), false 안쪽(폴드 펼친 화면).
+     * 안드로이드가 알려 주는 접힘선(FoldingFeature)이 있으면 안쪽이다
+     */
+    private var screenLong: Boolean? = null
+
+    /** 유튜브 자동재생으로 낯선 영상이 걸린 것을 마지막으로 알린 때 */
+    private var foreignAt = 0L
 
     /** 테이프 감긴 양 — 껐다 켜도 이어지게 가끔 저장 */
     private var savedTape = 0L
@@ -81,18 +87,20 @@ class TapeController private constructor(private val app: Context) {
         val bg = prefs.getBoolean("bg", true)
         PlaybackService.keepOnExit = bg
         val rep = prefs.getBoolean("repeat", false)
-        val shuf = prefs.getBoolean("shuffle", false)
+        // 재생 방식 — 예전 '셔플 켬' 설정이 있으면 이어받는다
+        val mode = prefs.getString("mode", null) ?: if (prefs.getBoolean("shuffle", false)) "S" else "A"
+        val shuf = mode == "S"
         savedTape = prefs.getLong("tape_ms", 0L)
         savedSide = prefs.getString("side", "A") ?: "A"
         run(Brain.send(
             "init", offsetMin.toString(), if (prefs.getBoolean("full", false)) "1" else "0",
             if (bg) "1" else "0", if (rep) "1" else "0", if (shuf) "1" else "0",
             savedTape.toString(), savedSide, if (prefs.getBoolean("remain", false)) "1" else "0",
-            if (prefs.getBoolean("lock_long", true)) "1" else "0", if (prefs.getBoolean("lock_square", false)) "1" else "0",
+            mode,
         ))
         last?.let { Brain.send("select", it.id) }
         state = UiState(
-            rack = saved, tape = last, fullScreen = Brain.last.fullScreen, bgPlay = bg, repeatOne = rep, shuffle = shuf,
+            rack = saved, tape = last, fullScreen = Brain.last.fullScreen, bgPlay = bg, repeatOne = rep, shuffle = shuf, mode = shufMode(mode),
             tapeMs = Brain.last.tapeMs, sideB = Brain.last.sideB,
             remain = Brain.last.remain, shownMs = Brain.last.shownMs,
         )
@@ -100,7 +108,18 @@ class TapeController private constructor(private val app: Context) {
             state = state.copy(message = "판단 엔진(.so)을 불러오지 못했어요: ${NativeEngine.loadError}")
         }
 
-        engine.onUpdate = { u ->
+        engine.onUpdate = onUpdate@{ u ->
+            // 재생기에 내가 꽂지 않은 영상이 걸렸다 (유튜브 자동재생) — Rust 가 재생 방식대로 되돌린다
+            val mine = engine.currentTapeId
+            val now = System.currentTimeMillis()
+            if (mine != null && u.videoId.isNotEmpty() && u.videoId != mine && !u.ad) {
+                if (now - foreignAt > 4000) {
+                    foreignAt = now
+                    DebugLog.add("낯선 영상 ${u.videoId} (내 곡 $mine)")
+                    run(Brain.send("foreign", u.videoId))
+                }
+                return@onUpdate
+            }
             run(Brain.send(
                 "poll", u.positionMs.toString(), u.durationMs.toString(),
                 b(u.playing), b(u.hasVideo), b(u.ad),
@@ -121,6 +140,9 @@ class TapeController private constructor(private val app: Context) {
     }
 
     private fun b(v: Boolean) = if (v) "1" else "0"
+
+    /** 재생 방식 글자 — 알 수 없는 값이면 전체 반복 */
+    private fun shufMode(m: String) = if (m == "S" || m == "O") m else "A"
     /** 지금 보고 있는 탭의 곡들 (전체면 내 테이프 전부) — 다음 곡·랜덤·반복은 이 안에서 */
     private fun shelf() = Tapes.filter(state.rack, state.tab)
     private fun rackIds() = shelf().joinToString(",") { it.id }
@@ -138,6 +160,8 @@ class TapeController private constructor(private val app: Context) {
         if (stageOk) webContext.baseContext = app
         MediaControls.onCommand = { cmd -> main.post { run(Brain.send("media", cmd, rackIds())) } }
         activity.applyFullScreen(Brain.last.fullScreen)
+        // 새 화면이 붙었다 — 이미 아는 화면(앞면/안쪽)이면 그 저장값을 다시 건다
+        applyPortraitLock(null)
     }
 
     private fun mountStage() {
@@ -287,12 +311,9 @@ class TapeController private constructor(private val app: Context) {
         onReset = { run(Brain.send("reset")) },
         onRepeat = { run(Brain.send("repeat")) },
         onCounter = { run(Brain.send("remain")) },
-        onPortraitLock = { run(Brain.send("plock")) },
-        onRefresh = {
-            layoutSeen = true
-            run(emptyList())
-        },
-        onShuffle = { run(Brain.send("shuffle")) },
+        onPortraitLock = { togglePortraitLock() },
+        onRefresh = { run(emptyList()) },
+        onShuffle = { run(Brain.send("mode")) },
         onToggleList = { state = state.copy(listOpen = !state.listOpen) },
         onClearMessage = { state = state.copy(message = null) },
         // BACKGROUND 건반 = 백그라운드 재생 켜고 끄기 (홈으로 보내는 버튼이 아님)
@@ -325,11 +346,8 @@ class TapeController private constructor(private val app: Context) {
                 "BACKGROUND" -> host?.goBackground()
                 "REPEAT" -> prefs.edit().putBoolean("repeat", value == "1").apply()
                 "REMAIN" -> prefs.edit().putBoolean("remain", value == "1").apply()
-                "PLOCK" -> prefs.edit()
-                    .putBoolean("lock_long", value.substringBefore('\t') == "1")
-                    .putBoolean("lock_square", value.substringAfter('\t') == "1")
-                    .apply()
-                "ROTATE" -> Unit // 아래에서 상태(portraitLock)로 매번 다시 건다
+                "MODE" -> prefs.edit().putString("mode", value).apply()
+                "CUE" -> load(value, play = false)
                 "DUR" -> {
                     // 곡 길이를 알았다 — 내 테이프·검색 결과에 적어 둔다
                     val id = value.substringBefore('\t')
@@ -346,6 +364,7 @@ class TapeController private constructor(private val app: Context) {
                     }
                 }
                 "SHUFFLE" -> prefs.edit().putBoolean("shuffle", value == "1").apply()
+                "MODE" -> Unit // 위 "MODE" 에서 이미 저장한다
                 "BGPLAY" -> {
                     val on = value == "1"
                     prefs.edit().putBoolean("bg", on).apply()
@@ -367,11 +386,10 @@ class TapeController private constructor(private val app: Context) {
             sideB = s.sideB,
             remain = s.remain,
             shownMs = s.shownMs,
-            portraitLock = s.portraitLock,
+            mode = s.mode,
         )
-        // 화면 회전 — 값이 바뀔 때만이 아니라 매번 지금 화면 종류의 설정을 다시 건다
-        // (예전엔 바뀔 때만 걸어서, 바깥 화면에서 푼 게 안쪽 화면까지 따라갔다)
-        if (layoutSeen) host?.applyRotation(!s.portraitLock)
+        // 재생 방식 건반 글자 — Rust 상태가 늘 셋 중 하나다
+        state = state.copy(shuffle = s.mode == "S")
         val side = if (s.sideB) "B" else "A"
         if (side != savedSide || kotlin.math.abs(s.tapeMs - savedTape) >= 10_000) {
             savedTape = s.tapeMs
@@ -384,13 +402,48 @@ class TapeController private constructor(private val app: Context) {
      * Rust 가 고른 테이프를 장착하고 재생기에 싣는다.
      * 듣기만 해서는 내 테이프에 꽂지 않는다 — 내 테이프는 ☆ 를 눌러 소장한 곡만.
      */
-    private fun load(id: String) {
+    private fun load(id: String, play: Boolean = true) {
         val tape = known[id] ?: state.rack.firstOrNull { it.id == id } ?: state.results.firstOrNull { it.id == id } ?: return
         store.rememberLast(tape)
         state = state.copy(tape = tape, listOpen = false, message = null)
-        engine.play(tape)
+        engine.play(tape, autoPlay = play)
+        if (!play) return
         // 곡이 바뀌면 알림 제목도 바꾼다 (장착은 늘 '듣는 중')
         PlaybackService.send(app, tape.title, tape.channel, true)
+    }
+
+    // ------------------------------------------------------------------ 화면 돌리기 (PORTRAIT LOCK)
+
+    /**
+     * 폴드 앞면/안쪽 — 안드로이드가 접힘선(FoldingFeature)으로 알려 준다 (앱 켜기·접기·펴기마다).
+     * 세로 고정 여부는 화면마다 따로 저장해 둔 값을 그대로 쓴다.
+     *  · 앞면(접은 화면·일반 폰): 처음엔 고정
+     *  · 안쪽(펼친 화면): 처음엔 돌아감
+     */
+    fun onFoldScreen(inner: Boolean) {
+        val front = !inner
+        val changed = front != screenLong
+        screenLong = front
+        applyPortraitLock(if (changed) "접힘선 ${if (inner) "있음" else "없음"}" else null)
+    }
+
+    private fun lockKey(long: Boolean) = if (long) "plock_front" else "plock_inner"
+
+    private fun applyPortraitLock(why: String?) {
+        val long = screenLong ?: return
+        val locked = prefs.getBoolean(lockKey(long), long)
+        state = state.copy(portraitLock = locked)
+        host?.applyRotation(!locked)
+        if (why != null) {
+            DebugLog.add("$why · ${if (long) "앞면" else "안쪽"} · 저장값 ${if (locked) "세로 고정" else "회전"} → 적용")
+        }
+    }
+
+    private fun togglePortraitLock() {
+        val long = screenLong ?: return
+        val now = !prefs.getBoolean(lockKey(long), long)
+        prefs.edit().putBoolean(lockKey(long), now).apply()
+        applyPortraitLock("PORTRAIT LOCK 누름")
     }
 
     // ------------------------------------------------------------------ 검색

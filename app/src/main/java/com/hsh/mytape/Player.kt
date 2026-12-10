@@ -28,6 +28,8 @@ data class PlayUpdate(
     val hasVideo: Boolean = false,
     val ad: Boolean = false,
     val muted: Boolean = false,
+    /** 재생기에 지금 걸린 영상 id (유튜브가 자동재생으로 다른 영상을 틀었는지 보려고) */
+    val videoId: String = "",
 )
 
 /**
@@ -279,6 +281,7 @@ class PlayerEngine(private val context: Context) {
                 hasVideo = o.optBoolean("ok", false),
                 ad = o.optBoolean("ad", false),
                 muted = o.optBoolean("muted", false),
+                videoId = o.optString("id", ""),
             )
             lastUpdate = v
             onUpdate?.invoke(v)

@@ -262,7 +262,8 @@
       paused: !!v.paused,
       ended: !!v.ended,
       ad: adShowing(),
-      muted: !!v.muted
+      muted: !!v.muted,
+      id: videoId()
     });
   };
 

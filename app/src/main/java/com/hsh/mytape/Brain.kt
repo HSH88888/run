@@ -32,8 +32,8 @@ object Brain {
         val remain: Boolean = false,
         /** 숫자판에 보일 시간 (지난 시간 또는 남은 시간) */
         val shownMs: Long = 0,
-        /** PORTRAIT LOCK — 지금 화면이 세로 고정인지 */
-        val portraitLock: Boolean = false,
+        /** 재생 방식 — S 셔플, A 전체 반복, O 한 번만(ONE WAY) */
+        val mode: String = "A",
     )
 
     @Volatile
@@ -77,11 +77,18 @@ object Brain {
     private val FULL = listOf(0f to 1672f)
     private val STACK = listOf(24f to 268f, 290f to 1142f, 1168f to 1482f)
 
+    /** Rust 가 판단한 화면 종류 — true 면 길쭉한 화면(폰·폴드 앞면), false 면 넓은 화면(폴드 안쪽·태블릿) */
+    fun screenLong(widthDp: Int, heightDp: Int): Boolean =
+        screenLong(send("layout", widthDp.toString(), heightDp.toString()), widthDp.toFloat(), heightDp.toFloat())
+
+    private fun screenLong(reply: List<Pair<String, String>>, w: Float, h: Float): Boolean =
+        reply.firstOrNull { it.first == "KIND" }?.second?.let { it == "long" }
+            ?: (maxOf(w, h) / minOf(w, h).coerceAtLeast(1f) > 1.6f)
+
     /** 화면 폭·높이(dp)에 맞는 배치 — Rust 판단 엔진. .so 가 없으면(컴퓨터 시험) 같은 규칙의 단순판 */
     fun layout(widthDp: Float, heightDp: Float): Plan {
         val reply = send("layout", widthDp.toInt().toString(), heightDp.toInt().toString())
-        val rotate = reply.firstOrNull { it.first == "ROTATE" }?.second?.let { it == "1" }
-            ?: (maxOf(widthDp, heightDp) / minOf(widthDp, heightDp).coerceAtLeast(1f) <= 1.6f)
+        val rotate = !screenLong(reply, widthDp, heightDp)
         val v = reply.firstOrNull { it.first == "LAYOUT" }?.second
         if (v != null) {
             val p = v.split('\t')
@@ -117,7 +124,7 @@ object Brain {
             sideB = p.getOrNull(12) == "B",
             remain = b(13),
             shownMs = p.getOrNull(14)?.toLongOrNull() ?: l(0),
-            portraitLock = b(15),
+            mode = p.getOrNull(15)?.takeIf { it == "S" || it == "A" || it == "O" } ?: "A",
         )
     }
 }

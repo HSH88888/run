@@ -22,7 +22,7 @@ object TiltMath {
     /** 이보다 작게 기울면 0 — 가만히 들고 있을 때 화면이 미세하게 흔들리지 않게 */
     const val DEAD_DEG = 0.7f
 
-    /** 이만큼 기울이면 화면 기울기가 최대(1.0) */
+    /** 이만큼 기울이면 화면 기울기가 최대(1.0) — 데크는 11°([Tilt3DLook.MAX_DEG]) 만 돈다 */
     const val FULL_DEG = 22f
 
     /** 손 떨림을 눌러 주는 시간 상수 (ms) */
@@ -107,8 +107,9 @@ object TiltMath {
 
 /** 화면에 넣을 3D 모양 값 — 시안(downloads/mytape-3d-preview.png)과 같은 수치 */
 object Tilt3DLook {
-    /** 최대 원근 기울기 (도) — 3D 데크가 이만큼 돈다 */
-    const val MAX_DEG = 20.0f
+    /** 최대 원근 기울기 (도) — 3D 데크가 이만큼 돈다.
+     *  손목을 22° 기울이면(=[TiltMath.FULL_DEG]) 데크는 11° — 손 각도의 약 0.5배로 묵직하게 */
+    const val MAX_DEG = 11.0f
 
     /** 카세트·릴이 밀리는 최대 시차 (사진 단위, 941 기준) — 폰에서 약 3dp */
     const val MAX_SHIFT = 8.0f
@@ -119,8 +120,8 @@ object Tilt3DLook {
     /** 카메라 거리 = 데크 높이의 몇 배 — GL(거리 3620 사진단위)와 같게 맞춘 값 */
     const val CAMERA = 3620f / 1672f
 
-    /** GL 데크와 같은 크기 (확대 없음 — 넘치는 부분은 둘 다 같이 잘린다) */
-    const val SCALE = 1.0f
+    /** GL 데크와 같은 확대 — 기울여도 바깥에 빈 틈이 안 생기게 살짝 크게 (GL 의 ZOOM 과 같은 값) */
+    const val SCALE = 1.045f
 
     /** 유리 반사광 최대 밝기 (0..1) */
     const val SHEEN = 0.10f

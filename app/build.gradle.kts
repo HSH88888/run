@@ -12,8 +12,8 @@ android {
         applicationId = "com.hsh.mytape.d3"
         minSdk = 26
         targetSdk = 34
-        versionCode = 2
-        versionName = "1.0.1"
+        versionCode = 3
+        versionName = "1.0.2"
         resourceConfigurations += listOf("ko", "en")
         // 판단 엔진(.so)은 폰(arm64)에만 싣는다 — 다른 CPU 에서는 Kotlin 대신이 돈다
         // 폰은 arm64, 자동 빌드의 가상 폰(에뮬레이터) 시뮬레이션은 x86_64
@@ -69,6 +69,9 @@ dependencies {
     // 유튜브 페이지가 뜨기 전에 스크립트를 심는다 (document start)
     implementation("androidx.webkit:webkit:1.11.0")
     implementation("androidx.activity:activity-compose:1.9.2")
+    // 폴드 앞면/안쪽 화면 알기 (FoldingFeature)
+    implementation("androidx.window:window:1.3.0")
+    implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.6")
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.foundation:foundation")
     implementation("androidx.compose.material3:material3")
