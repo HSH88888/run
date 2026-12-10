@@ -1,0 +1,673 @@
+package com.hsh.mytape
+
+import android.content.Context
+import android.opengl.GLES30
+import android.opengl.GLSurfaceView
+import android.opengl.Matrix
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.nio.FloatBuffer
+import javax.microedition.khronos.egl.EGLConfig
+import javax.microedition.khronos.opengles.GL10
+
+/**
+ * 카세트 데크를 진짜 3D 로 그린다 (OpenGL ES 3.0).
+ *
+ * 좌표는 사진 픽셀 그대로다: 941×1672, 가운데가 원점, +z 가 화면 쪽.
+ *  · 앞면은 `deck_base.jpg` 사진 그대로(빛을 받지 않는다 — 평소 화면이 지금과 똑같다)
+ *  · 본체 옆·위·아래는 `metal_even.jpg` 브러시드 메탈에 실시간 조명
+ *  · 카세트는 앞면에서 40단위 들어간 홈 안에 앉고, 테이프 창은 다시 60단위 파인 우물
+ *  · 테이프 팩·허브는 우물 안 실제 깊이, 유리창은 스페큘러 반사
+ *
+ * 회전은 [TiltMath] 가 만든 pitch/roll(-1..1)로 들어온다.
+ */
+class Deck3DView(context: Context) : GLSurfaceView(context) {
+
+    private val renderer = DeckRenderer(context.applicationContext)
+
+    /** 위/아래·좌/우 기울기 (-1..1). 화면 쪽에서 계속 바꿔 넣는다 */
+    @Volatile var pitch = 0f
+    @Volatile var roll = 0f
+
+    /** 지금 면 (true = B면) */
+    @Volatile var sideB = false
+
+    /** 테이프가 도는 각도 (도) */
+    @Volatile var spinLeft = 0f
+    @Volatile var spinRight = 0f
+
+    /** 감긴 양에 따른 릴 반지름 */
+    @Volatile var radiusLeft = 120f
+    @Volatile var radiusRight = 120f
+
+    init {
+        setEGLContextClientVersion(3)
+        setEGLConfigChooser(8, 8, 8, 8, 16, 0)
+        preserveEGLContextOnPause = true
+        setRenderer(renderer)
+        renderMode = RENDERMODE_WHEN_DIRTY
+    }
+
+    fun requestDraw() = requestRender()
+
+    override fun onDetachedFromWindow() {
+        super.onDetachedFromWindow()
+    }
+
+    // ------------------------------------------------------------------ 그리기
+    private class Group(
+        var first: Int, var count: Int, var tex: Int, var lit: Boolean,
+        var color: FloatArray, var blend: Boolean,
+        /** 0 없음 · 1 왼릴 · 2 오른릴 */
+        var reel: Int = 0,
+        /** 원판 중심 (확대용) */
+        var center: FloatArray? = null,
+    )
+
+    private class DeckRenderer(private val app: Context) : GLSurfaceView.Renderer {
+
+        // ---- 셰이더 ----
+        private val vs = """
+            #version 300 es
+            uniform mat4 uProj;
+            uniform mat4 uView;
+            uniform mat4 uModel;
+            uniform float uUvRot;
+            uniform vec3 uCenter;
+            uniform float uScaleK;
+            in vec3 aPos;
+            in vec2 aUv;
+            in vec3 aNrm;
+            out vec2 vUv;
+            out vec3 vNrm;
+            out vec3 vWorld;
+            void main() {
+                vec3 pos = aPos;
+                if (uScaleK > 0.0) pos = uCenter + (pos - uCenter) * uScaleK;
+                vec4 w = uModel * vec4(pos, 1.0);
+                vWorld = w.xyz;
+                vNrm = mat3(uModel) * aNrm;
+                vec2 uv = aUv;
+                if (uUvRot != 0.0) {
+                    float c = cos(uUvRot), s2 = sin(uUvRot);
+                    vec2 d = uv - vec2(0.5);
+                    uv = vec2(d.x * c - d.y * s2, d.x * s2 + d.y * c) + vec2(0.5);
+                }
+                vUv = uv;
+                gl_Position = uProj * uView * w;
+            }
+        """.trimIndent()
+
+        private val fs = """
+            #version 300 es
+            precision mediump float;
+            uniform sampler2D uTex;
+            uniform int uUseTex;
+            uniform int uLit;
+            uniform vec4 uColor;
+            uniform vec3 uEye;
+
+            uniform vec3 uKd[3];
+            uniform vec3 uKc[3];
+            uniform vec3 uKs[3];
+
+            in vec2 vUv;
+            in vec3 vNrm;
+            in vec3 vWorld;
+            out vec4 frag;
+
+            void main() {
+                vec4 base = uColor;
+                if (uUseTex == 1) base *= texture(uTex, vUv);
+                if (uLit == 1) {
+                    vec3 n = normalize(vNrm);
+                    vec3 v = normalize(uEye - vWorld);
+                    vec3 col = base.rgb * 0.42;                    // 주변광
+                    for (int i = 0; i < 3; i++) {
+                        vec3 l = normalize(uKd[i]);
+                        float ndl = max(dot(n, l), 0.0);
+                        col += base.rgb * uKc[i] * ndl;
+                        vec3 h = normalize(l + v);
+                        float spec = pow(max(dot(n, h), 0.0), 42.0);
+                        col += uKs[i] * spec * uKc[i];
+                    }
+                    frag = vec4(col, base.a);
+                } else {
+                    frag = base;
+                }
+            }
+        """.trimIndent()
+
+        private var prog = 0
+        private var aPos = 0
+        private var aUv = 0
+        private var aNrm = 0
+        private var uProj = 0
+        private var uView = 0
+        private var uModel = 0
+        private var uTex = 0
+        private var uUseTex = 0
+        private var uLit = 0
+        private var uColor = 0
+        private var uEye = 0
+        private var uKd = 0
+        private var uKc = 0
+        private var uKs = 0
+        private var uUvRot = 0
+        private var uCenter = 0
+        private var uScaleK = 0
+
+        private var vbo = 0
+        private val groups = ArrayList<Group>()
+        private val tex = IntArray(6)
+        private val TEX_BASE = 0
+        private val TEX_METAL = 1
+        private val TEX_PACK = 2
+        private val TEX_HUB_L = 3
+        private val TEX_HUB_R = 4
+        private val TEX_GLASS = 5
+
+        private val proj = FloatArray(16)
+        private val view = FloatArray(16)
+        private val model = FloatArray(16)
+        private val tmp = FloatArray(16)
+        private val eye = floatArrayOf(0f, 0f, CAMERA_Z)
+
+        private val rotX = FloatArray(16)
+        private val rotY = FloatArray(16)
+
+        private var w = 1
+        private var h = 1
+        private var ready = false
+
+        // 매 프레임 바뀌는 값 (뷰에서 넘겨받는다)
+        var pitch = 0f
+        var roll = 0f
+        var sideB = false
+        var spinL = 0f
+        var spinR = 0f
+        var rL = 120f
+        var rR = 120f
+
+        override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
+            prog = glInit()
+            vbo = buildGeometry()
+            loadTextures()
+            ready = true
+            GLES30.glEnable(GLES30.GL_DEPTH_TEST)
+            GLES30.glDepthFunc(GLES30.GL_LEQUAL)
+            GLES30.glClearColor(0f, 0f, 0f, 1f)
+        }
+
+        override fun onSurfaceChanged(gl: GL10?, width: Int, height: Int) {
+            w = width
+            h = height
+            GLES30.glViewport(0, 0, width, height)
+            val aspect = width.toFloat() / height.toFloat()
+            Matrix.perspectiveM(proj, 0, VIEW_DEG, aspect, 100f, 20000f)
+            Matrix.setLookAtM(view, 0, 0f, 0f, CAMERA_Z, 0f, 0f, 0f, 0f, 1f, 0f)
+        }
+
+        fun setState(pitch: Float, roll: Float, sideB: Boolean, sl: Float, sr: Float, rl: Float, rr: Float) {
+            this.pitch = pitch
+            this.roll = roll
+            this.sideB = sideB
+            this.spinL = sl
+            this.spinR = sr
+            this.rL = rl
+            this.rR = rr
+        }
+
+        override fun onDrawFrame(gl: GL10?) {
+            GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT or GLES30.GL_DEPTH_BUFFER_BIT)
+            if (!ready) return
+
+            Matrix.setIdentityM(model, 0)
+            Matrix.rotateM(model, 0, -pitch * MAX_DEG, 1f, 0f, 0f)   // 위로 들면 윗면이 뒤로
+            Matrix.rotateM(model, 0, roll * MAX_DEG, 0f, 1f, 0f)     // 오른쪽을 들면 오른면이 뒤로
+
+            GLES30.glUseProgram(prog)
+            GLES30.glUniformMatrix4fv(uProj, 1, false, proj, 0)
+            GLES30.glUniformMatrix4fv(uView, 1, false, view, 0)
+            GLES30.glUniformMatrix4fv(uModel, 1, false, model, 0)
+            GLES30.glUniform3fv(uEye, 1, eye, 0)
+            GLES30.glUniform3fv(uKd, 3, LIGHTS_DIR, 0)
+            GLES30.glUniform3fv(uKc, 3, LIGHTS_COL, 0)
+            GLES30.glUniform3fv(uKs, 3, SPEC, 0)
+            GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+            GLES30.glUniform1i(uTex, 0)
+
+            GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, vbo)
+            GLES30.glEnableVertexAttribArray(aPos)
+            GLES30.glEnableVertexAttribArray(aUv)
+            GLES30.glEnableVertexAttribArray(aNrm)
+            val stride = 8 * 4
+            GLES30.glVertexAttribPointer(aPos, 3, GLES30.GL_FLOAT, false, stride, 0)
+            GLES30.glVertexAttribPointer(aUv, 2, GLES30.GL_FLOAT, false, stride, 12)
+            GLES30.glVertexAttribPointer(aNrm, 3, GLES30.GL_FLOAT, false, stride, 20)
+
+            for (g in groups) {
+                if (g.count == 0) continue
+                GLES30.glUniform1i(uLit, if (g.lit) 1 else 0)
+                var rot = 0f
+                if (g.reel == 1) rot = Math.toRadians(spinL.toDouble()).toFloat()
+                if (g.reel == 2) rot = Math.toRadians(spinR.toDouble()).toFloat()
+                GLES30.glUniform1f(uUvRot, rot)
+                val c = g.center
+                if (c != null) {
+                    GLES30.glUniform3fv(uCenter, 1, c, 0)
+                    val r = if (g.reel == 1) rL else rR
+                    GLES30.glUniform1f(uScaleK, (r / 120f).coerceIn(0.35f, 1.35f))
+                } else {
+                    GLES30.glUniform1f(uScaleK, 0f)
+                }
+                GLES30.glUniform4fv(uColor, 1, g.color, 0)
+                if (g.tex >= 0) {
+                    GLES30.glUniform1i(uUseTex, 1)
+                    GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, tex[g.tex])
+                } else {
+                    GLES30.glUniform1i(uUseTex, 0)
+                }
+                if (g.blend) {
+                    GLES30.glEnable(GLES30.GL_BLEND)
+                    GLES30.glBlendFunc(GLES30.GL_SRC_ALPHA, GLES30.GL_ONE_MINUS_SRC_ALPHA)
+                } else {
+                    GLES30.glDisable(GLES30.GL_BLEND)
+                }
+                GLES30.glDrawArrays(GLES30.GL_TRIANGLES, g.first, g.count)
+            }
+            GLES30.glDisable(GLES30.GL_BLEND)
+        }
+
+        // -------------------------------------------------------------- 초기화
+        private fun glInit(): Int {
+            val v = compile(GLES30.GL_VERTEX_SHADER, vs)
+            val f = compile(GLES30.GL_FRAGMENT_SHADER, fs)
+            val p = GLES30.glCreateProgram()
+            GLES30.glAttachShader(p, v)
+            GLES30.glAttachShader(p, f)
+            GLES30.glLinkProgram(p)
+            GLES30.glDeleteShader(v)
+            GLES30.glDeleteShader(f)
+            aPos = GLES30.glGetAttribLocation(p, "aPos")
+            aUv = GLES30.glGetAttribLocation(p, "aUv")
+            aNrm = GLES30.glGetAttribLocation(p, "aNrm")
+            uProj = GLES30.glGetUniformLocation(p, "uProj")
+            uView = GLES30.glGetUniformLocation(p, "uView")
+            uModel = GLES30.glGetUniformLocation(p, "uModel")
+            uTex = GLES30.glGetUniformLocation(p, "uTex")
+            uUseTex = GLES30.glGetUniformLocation(p, "uUseTex")
+            uLit = GLES30.glGetUniformLocation(p, "uLit")
+            uColor = GLES30.glGetUniformLocation(p, "uColor")
+            uEye = GLES30.glGetUniformLocation(p, "uEye")
+            uKd = GLES30.glGetUniformLocation(p, "uKd[0]")
+            uKc = GLES30.glGetUniformLocation(p, "uKc[0]")
+            uKs = GLES30.glGetUniformLocation(p, "uKs[0]")
+            uUvRot = GLES30.glGetUniformLocation(p, "uUvRot")
+            uCenter = GLES30.glGetUniformLocation(p, "uCenter")
+            uScaleK = GLES30.glGetUniformLocation(p, "uScaleK")
+            return p
+        }
+
+        private fun compile(type: Int, src: String): Int {
+            val s = GLES30.glCreateShader(type)
+            GLES30.glShaderSource(s, src)
+            GLES30.glCompileShader(s)
+            return s
+        }
+
+        private fun loadTextures() {
+            val ids = intArrayOf(TEX_BASE, TEX_METAL, TEX_PACK, TEX_HUB_L, TEX_HUB_R, TEX_GLASS)
+            val res = intArrayOf(
+                R.drawable.deck_base, R.drawable.metal_even, R.drawable.pack,
+                R.drawable.hub_l, R.drawable.hub_r, R.drawable.glass,
+            )
+            for (i in ids.indices) {
+                tex[ids[i]] = GL.load(app, res[i])
+            }
+        }
+
+        // -------------------------------------------------------------- 지오메트리
+        private fun buildGeometry(): Int {
+            val v = ArrayList<Float>(20000)
+
+            fun quad(
+                p0: FloatArray, p1: FloatArray, p2: FloatArray, p3: FloatArray,
+                uv0: FloatArray, uv1: FloatArray, uv2: FloatArray, uv3: FloatArray,
+                n: FloatArray,
+            ) {
+                // 두 삼각형 (반시계)
+                for (idx in intArrayOf(0, 1, 2, 0, 2, 3)) {
+                    val p = arrayOf(p0, p1, p2, p3)[idx]
+                    val t = arrayOf(uv0, uv1, uv2, uv3)[idx]
+                    v.add(p[0]); v.add(p[1]); v.add(p[2])
+                    v.add(t[0]); v.add(t[1])
+                    v.add(n[0]); v.add(n[1]); v.add(n[2])
+                }
+            }
+
+            fun add(g: Group, block: () -> Unit) {
+                g.first = v.size / 8
+                block()
+                g.count = v.size / 8 - g.first
+                groups.add(g)
+            }
+
+            // 사진 좌표 → 3D
+            fun x(px: Float) = px - W / 2f
+            fun y(py: Float) = H / 2f - py
+            fun u(px: Float) = px / W
+            fun tv(py: Float) = py / H
+
+            // 앞면 조각 하나 (사진의 일부를 그대로)
+            fun photoQuad(
+                g: Group, x0: Float, x1: Float, y0: Float, y1: Float, z: Float,
+            ) {
+                add(g) {
+                    val p00 = floatArrayOf(x(x0), y(y0), z)
+                    val p10 = floatArrayOf(x(x1), y(y0), z)
+                    val p11 = floatArrayOf(x(x1), y(y1), z)
+                    val p01 = floatArrayOf(x(x0), y(y1), z)
+                    quad(
+                        p00, p10, p11, p01,
+                        floatArrayOf(u(x0), tv(y0)), floatArrayOf(u(x1), tv(y0)),
+                        floatArrayOf(u(x1), tv(y1)), floatArrayOf(u(x0), tv(y1)),
+                        floatArrayOf(0f, 0f, 1f),
+                    )
+                }
+            }
+
+            val mFront = floatArrayOf(1f, 1f, 1f, 1f)
+            val metalCol = floatArrayOf(1f, 1f, 1f, 1f)
+            val darkCol = floatArrayOf(1f, 1f, 1f, 1f)
+
+            // ---- 앞면 (카세트 홈 BAY 를 뺀 네 조각) ----
+            photoQuad(Group(0, 0, TEX_BASE, false, mFront, false), 0f, W, 0f, BAY_Y0, 0f)
+            photoQuad(Group(0, 0, TEX_BASE, false, mFront, false), 0f, W, BAY_Y1, H, 0f)
+            photoQuad(Group(0, 0, TEX_BASE, false, mFront, false), 0f, BAY_X0, BAY_Y0, BAY_Y1, 0f)
+            photoQuad(Group(0, 0, TEX_BASE, false, mFront, false), BAY_X1, W, BAY_Y0, BAY_Y1, 0f)
+
+            // ---- 본체 옆·위·아래 (금속, 두께 DEPTH) ----
+            val zf = 0f
+            val zb = -DEPTH
+            // 위
+            add(Group(0, 0, TEX_METAL, true, metalCol, false)) {
+                quad(
+                    floatArrayOf(x(0f), y(0f), zf), floatArrayOf(x(W), y(0f), zf),
+                    floatArrayOf(x(W), y(0f), zb), floatArrayOf(x(0f), y(0f), zb),
+                    floatArrayOf(0f, 0f), floatArrayOf(1f, 0f), floatArrayOf(1f, 0.2f), floatArrayOf(0f, 0.2f),
+                    floatArrayOf(0f, 1f, 0f),
+                )
+            }
+            // 아래
+            add(Group(0, 0, TEX_METAL, true, metalCol, false)) {
+                quad(
+                    floatArrayOf(x(0f), y(H), zb), floatArrayOf(x(W), y(H), zb),
+                    floatArrayOf(x(W), y(H), zf), floatArrayOf(x(0f), y(H), zf),
+                    floatArrayOf(0f, 0.2f), floatArrayOf(1f, 0.2f), floatArrayOf(1f, 0f), floatArrayOf(0f, 0f),
+                    floatArrayOf(0f, -1f, 0f),
+                )
+            }
+            // 왼
+            add(Group(0, 0, TEX_METAL, true, metalCol, false)) {
+                quad(
+                    floatArrayOf(x(0f), y(0f), zb), floatArrayOf(x(0f), y(H), zb),
+                    floatArrayOf(x(0f), y(H), zf), floatArrayOf(x(0f), y(0f), zf),
+                    floatArrayOf(0f, 0.2f), floatArrayOf(1f, 0.2f), floatArrayOf(1f, 0f), floatArrayOf(0f, 0f),
+                    floatArrayOf(-1f, 0f, 0f),
+                )
+            }
+            // 오른
+            add(Group(0, 0, TEX_METAL, true, metalCol, false)) {
+                quad(
+                    floatArrayOf(x(W), y(0f), zf), floatArrayOf(x(W), y(H), zf),
+                    floatArrayOf(x(W), y(H), zb), floatArrayOf(x(W), y(0f), zb),
+                    floatArrayOf(0f, 0f), floatArrayOf(1f, 0f), floatArrayOf(1f, 0.2f), floatArrayOf(0f, 0.2f),
+                    floatArrayOf(1f, 0f, 0f),
+                )
+            }
+            // 뒤
+            add(Group(0, 0, -1, true, floatArrayOf(0.03f, 0.03f, 0.03f, 1f), false)) {
+                quad(
+                    floatArrayOf(x(W), y(0f), zb), floatArrayOf(x(0f), y(0f), zb),
+                    floatArrayOf(x(0f), y(H), zb), floatArrayOf(x(W), y(H), zb),
+                    floatArrayOf(0f, 0f), floatArrayOf(1f, 0f), floatArrayOf(1f, 1f), floatArrayOf(0f, 1f),
+                    floatArrayOf(0f, 0f, -1f),
+                )
+            }
+
+            // ---- 홈 벽 (앞면 → 카세트 앞면) ----
+            val cassetteZ = -BAY_Z
+            // 천장 (아래를 봄)
+            add(Group(0, 0, TEX_METAL, true, floatArrayOf(0.30f, 0.28f, 0.25f, 1f), false)) {
+                quad(
+                    floatArrayOf(x(BAY_X0), y(BAY_Y0), zf), floatArrayOf(x(BAY_X1), y(BAY_Y0), zf),
+                    floatArrayOf(x(BAY_X1), y(BAY_Y0), cassetteZ), floatArrayOf(x(BAY_X0), y(BAY_Y0), cassetteZ),
+                    floatArrayOf(0f, 0f), floatArrayOf(1f, 0f), floatArrayOf(1f, 0.2f), floatArrayOf(0f, 0.2f),
+                    floatArrayOf(0f, -1f, 0f),
+                )
+            }
+            // 바닥
+            add(Group(0, 0, TEX_METAL, true, floatArrayOf(0.30f, 0.28f, 0.25f, 1f), false)) {
+                quad(
+                    floatArrayOf(x(BAY_X0), y(BAY_Y1), cassetteZ), floatArrayOf(x(BAY_X1), y(BAY_Y1), cassetteZ),
+                    floatArrayOf(x(BAY_X1), y(BAY_Y1), zf), floatArrayOf(x(BAY_X0), y(BAY_Y1), zf),
+                    floatArrayOf(0f, 0.2f), floatArrayOf(1f, 0.2f), floatArrayOf(1f, 0f), floatArrayOf(0f, 0f),
+                    floatArrayOf(0f, 1f, 0f),
+                )
+            }
+            // 왼벽
+            add(Group(0, 0, TEX_METAL, true, floatArrayOf(0.26f, 0.24f, 0.22f, 1f), false)) {
+                quad(
+                    floatArrayOf(x(BAY_X0), y(BAY_Y0), cassetteZ), floatArrayOf(x(BAY_X0), y(BAY_Y1), cassetteZ),
+                    floatArrayOf(x(BAY_X0), y(BAY_Y1), zf), floatArrayOf(x(BAY_X0), y(BAY_Y0), zf),
+                    floatArrayOf(0f, 0.2f), floatArrayOf(1f, 0.2f), floatArrayOf(1f, 0f), floatArrayOf(0f, 0f),
+                    floatArrayOf(1f, 0f, 0f),
+                )
+            }
+            // 오른벽
+            add(Group(0, 0, TEX_METAL, true, floatArrayOf(0.26f, 0.24f, 0.22f, 1f), false)) {
+                quad(
+                    floatArrayOf(x(BAY_X1), y(BAY_Y0), zf), floatArrayOf(x(BAY_X1), y(BAY_Y1), zf),
+                    floatArrayOf(x(BAY_X1), y(BAY_Y1), cassetteZ), floatArrayOf(x(BAY_X1), y(BAY_Y0), cassetteZ),
+                    floatArrayOf(0f, 0f), floatArrayOf(1f, 0f), floatArrayOf(1f, 0.2f), floatArrayOf(0f, 0.2f),
+                    floatArrayOf(-1f, 0f, 0f),
+                )
+            }
+
+            // ---- 카세트 앞면 (창 WIN 을 뺀 네 조각, 조금 더 들어가 있다) ----
+            val cz = cassetteZ - 1f
+            photoQuad(Group(0, 0, TEX_BASE, false, mFront, false), CASS_X0, CASS_X1, CASS_Y0, WIN_Y0, cz)
+            photoQuad(Group(0, 0, TEX_BASE, false, mFront, false), CASS_X0, CASS_X1, WIN_Y1, CASS_Y1, cz)
+            photoQuad(Group(0, 0, TEX_BASE, false, mFront, false), CASS_X0, WIN_X0, WIN_Y0, WIN_Y1, cz)
+            photoQuad(Group(0, 0, TEX_BASE, false, mFront, false), WIN_X1, CASS_X1, WIN_Y0, WIN_Y1, cz)
+
+            // ---- 테이프 창 우물 ----
+            val wellBack = cz - WIN_Z
+            add(Group(0, 0, TEX_METAL, true, floatArrayOf(0.16f, 0.15f, 0.14f, 1f), false)) {   // 천장
+                quad(
+                    floatArrayOf(x(WIN_X0), y(WIN_Y0), cz), floatArrayOf(x(WIN_X1), y(WIN_Y0), cz),
+                    floatArrayOf(x(WIN_X1), y(WIN_Y0), wellBack), floatArrayOf(x(WIN_X0), y(WIN_Y0), wellBack),
+                    floatArrayOf(0f, 0f), floatArrayOf(1f, 0f), floatArrayOf(1f, 0.2f), floatArrayOf(0f, 0.2f),
+                    floatArrayOf(0f, -1f, 0f),
+                )
+            }
+            add(Group(0, 0, TEX_METAL, true, floatArrayOf(0.16f, 0.15f, 0.14f, 1f), false)) {   // 바닥
+                quad(
+                    floatArrayOf(x(WIN_X0), y(WIN_Y1), wellBack), floatArrayOf(x(WIN_X1), y(WIN_Y1), wellBack),
+                    floatArrayOf(x(WIN_X1), y(WIN_Y1), cz), floatArrayOf(x(WIN_X0), y(WIN_Y1), cz),
+                    floatArrayOf(0f, 0.2f), floatArrayOf(1f, 0.2f), floatArrayOf(1f, 0f), floatArrayOf(0f, 0f),
+                    floatArrayOf(0f, 1f, 0f),
+                )
+            }
+            add(Group(0, 0, TEX_METAL, true, floatArrayOf(0.14f, 0.13f, 0.12f, 1f), false)) {   // 왼벽
+                quad(
+                    floatArrayOf(x(WIN_X0), y(WIN_Y0), wellBack), floatArrayOf(x(WIN_X0), y(WIN_Y1), wellBack),
+                    floatArrayOf(x(WIN_X0), y(WIN_Y1), cz), floatArrayOf(x(WIN_X0), y(WIN_Y0), cz),
+                    floatArrayOf(0f, 0.2f), floatArrayOf(1f, 0.2f), floatArrayOf(1f, 0f), floatArrayOf(0f, 0f),
+                    floatArrayOf(1f, 0f, 0f),
+                )
+            }
+            add(Group(0, 0, TEX_METAL, true, floatArrayOf(0.14f, 0.13f, 0.12f, 1f), false)) {   // 오른벽
+                quad(
+                    floatArrayOf(x(WIN_X1), y(WIN_Y0), cz), floatArrayOf(x(WIN_X1), y(WIN_Y1), cz),
+                    floatArrayOf(x(WIN_X1), y(WIN_Y1), wellBack), floatArrayOf(x(WIN_X1), y(WIN_Y0), wellBack),
+                    floatArrayOf(0f, 0f), floatArrayOf(1f, 0f), floatArrayOf(1f, 0.2f), floatArrayOf(0f, 0.2f),
+                    floatArrayOf(-1f, 0f, 0f),
+                )
+            }
+            // 창 바닥
+            add(Group(0, 0, -1, false, floatArrayOf(0.06f, 0.05f, 0.05f, 1f), false)) {
+                quad(
+                    floatArrayOf(x(WIN_X0), y(WIN_Y0), wellBack), floatArrayOf(x(WIN_X1), y(WIN_Y0), wellBack),
+                    floatArrayOf(x(WIN_X1), y(WIN_Y1), wellBack), floatArrayOf(x(WIN_X0), y(WIN_Y1), wellBack),
+                    floatArrayOf(0f, 0f), floatArrayOf(1f, 0f), floatArrayOf(1f, 1f), floatArrayOf(0f, 1f),
+                    floatArrayOf(0f, 0f, 1f),
+                )
+            }
+
+            // ---- 테이프 (우물 안 실제 깊이) ----
+            add(Group(0, 0, TEX_PACK, false, floatArrayOf(1f, 1f, 1f, 1f), true, 1,
+                floatArrayOf(x(REEL_X0), y(REEL_Y), wellBack + 14f))) {
+                discQuad(v, x(REEL_X0), y(REEL_Y), wellBack + 14f, 120f, RING_UV)
+            }
+            add(Group(0, 0, TEX_PACK, false, floatArrayOf(1f, 1f, 1f, 1f), true, 2,
+                floatArrayOf(x(REEL_X1), y(REEL_Y), wellBack + 14f))) {
+                discQuad(v, x(REEL_X1), y(REEL_Y), wellBack + 14f, 120f, RING_UV)
+            }
+            add(Group(0, 0, TEX_HUB_L, false, floatArrayOf(1f, 1f, 1f, 1f), true, 1)) {
+                discQuad(v, x(REEL_X0), y(REEL_Y), wellBack + 14.6f, HUB_R, FULL_UV)
+            }
+            add(Group(0, 0, TEX_HUB_R, false, floatArrayOf(1f, 1f, 1f, 1f), true, 2)) {
+                discQuad(v, x(REEL_X1), y(REEL_Y), wellBack + 14.6f, HUB_R, FULL_UV)
+            }
+
+            // ---- 유리 ----
+            add(Group(0, 0, -1, false, floatArrayOf(1f, 1f, 1f, 0.05f), true)) {
+                quad(
+                    floatArrayOf(x(WIN_X0), y(WIN_Y0), cz + 1.5f), floatArrayOf(x(WIN_X1), y(WIN_Y0), cz + 1.5f),
+                    floatArrayOf(x(WIN_X1), y(WIN_Y1), cz + 1.5f), floatArrayOf(x(WIN_X0), y(WIN_Y1), cz + 1.5f),
+                    floatArrayOf(0f, 0f), floatArrayOf(1f, 0f), floatArrayOf(1f, 1f), floatArrayOf(0f, 1f),
+                    floatArrayOf(0f, 0f, 1f),
+                )
+            }
+            add(Group(0, 0, TEX_GLASS, false, floatArrayOf(1f, 1f, 1f, 0.75f), true)) {
+                quad(
+                    floatArrayOf(x(GLASS_X0), y(GLASS_Y0), cz + 2f), floatArrayOf(x(GLASS_X1), y(GLASS_Y0), cz + 2f),
+                    floatArrayOf(x(GLASS_X1), y(GLASS_Y1), cz + 2f), floatArrayOf(x(GLASS_X0), y(GLASS_Y1), cz + 2f),
+                    floatArrayOf(0f, 0f), floatArrayOf(1f, 0f), floatArrayOf(1f, 1f), floatArrayOf(0f, 1f),
+                    floatArrayOf(0f, 0f, 1f),
+                )
+            }
+
+            val data = FloatArray(v.size)
+            for (i in v.indices) data[i] = v[i]
+            val buf: FloatBuffer = ByteBuffer.allocateDirect(data.size * 4)
+                .order(ByteOrder.nativeOrder()).asFloatBuffer()
+            buf.put(data).position(0)
+            val ids = IntArray(1)
+            GLES30.glGenBuffers(1, ids, 0)
+            GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, ids[0])
+            GLES30.glBufferData(GLES30.GL_ARRAY_BUFFER, data.size * 4, buf, GLES30.GL_STATIC_DRAW)
+            return ids[0]
+        }
+
+        private fun discQuad(
+            v: ArrayList<Float>, cx: Float, cy: Float, z: Float, r: Float, fullUv: Boolean,
+        ) {
+            val u0 = 0f
+            val v0 = 0f
+            val u1 = 1f
+            val v1 = 1f
+            val p00 = floatArrayOf(cx - r, cy + r, z)
+            val p10 = floatArrayOf(cx + r, cy + r, z)
+            val p11 = floatArrayOf(cx + r, cy - r, z)
+            val p01 = floatArrayOf(cx - r, cy - r, z)
+            val t00 = floatArrayOf(u0, v0)
+            val t10 = floatArrayOf(u1, v0)
+            val t11 = floatArrayOf(u1, v1)
+            val t01 = floatArrayOf(u0, v1)
+            val n = floatArrayOf(0f, 0f, 1f)
+            for (idx in intArrayOf(0, 1, 2, 0, 2, 3)) {
+                val p = arrayOf(p00, p10, p11, p01)[idx]
+                val t = arrayOf(t00, t10, t11, t01)[idx]
+                v.add(p[0]); v.add(p[1]); v.add(p[2])
+                v.add(t[0]); v.add(t[1])
+                v.add(n[0]); v.add(n[1]); v.add(n[2])
+            }
+        }
+    }
+
+    companion object {
+        const val W = 941f
+        const val H = 1672f
+        const val CAMERA_Z = 3620f
+        const val VIEW_DEG = 26f
+        const val MAX_DEG = 20f
+
+        const val BAY_X0 = 86f
+        const val BAY_X1 = 858f
+        const val BAY_Y0 = 516f
+        const val BAY_Y1 = 822f
+        const val CASS_X0 = 90f
+        const val CASS_X1 = 854f
+        const val CASS_Y0 = 520f
+        const val CASS_Y1 = 818f
+        const val WIN_X0 = 235f
+        const val WIN_X1 = 705f
+        const val WIN_Y0 = 583f
+        const val WIN_Y1 = 737f
+        const val GLASS_X0 = 392f
+        const val GLASS_X1 = 548f
+        const val GLASS_Y0 = 622f
+        const val GLASS_Y1 = 698f
+        const val REEL_X0 = 312.5f
+        const val REEL_X1 = 627.5f
+        const val REEL_Y = 660f
+        const val HUB_R = 80f
+
+        const val BAY_Z = 40f
+        const val WIN_Z = 60f
+        const val DEPTH = 120f
+
+        private val RING_UV = true
+        private val FULL_UV = true
+
+        private val LIGHTS_DIR = floatArrayOf(
+            -0.5f, 0.8f, 1.0f,
+            0.95f, -0.3f, 0.5f,
+            0.1f, 1.0f, 0.25f,
+        )
+        private val LIGHTS_COL = floatArrayOf(
+            0.95f, 0.90f, 0.82f,
+            0.16f, 0.20f, 0.26f,
+            0.22f, 0.22f, 0.24f,
+        )
+        private val SPEC = floatArrayOf(
+            0.55f, 0.52f, 0.46f,
+            0.10f, 0.12f, 0.14f,
+            0.14f, 0.14f, 0.14f,
+        )
+    }
+}
+
+/** 그림 파일을 GL 텍스처로 */
+object GL {
+    fun load(app: Context, resId: Int): Int {
+        val opts = android.graphics.BitmapFactory.Options()
+        opts.inPreferredConfig = android.graphics.Bitmap.Config.ARGB_8888
+        val bmp = android.graphics.BitmapFactory.decodeResource(app.resources, resId, opts)
+            ?: return 0
+        val ids = IntArray(1)
+        GLES30.glGenTextures(1, ids, 0)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, ids[0])
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR_MIPMAP_LINEAR)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
+        android.opengl.GLUtils.texImage2D(GLES30.GL_TEXTURE_2D, 0, bmp, 0)
+        GLES30.glGenerateMipmap(GLES30.GL_TEXTURE_2D)
+        bmp.recycle()
+        return ids[0]
+    }
+}

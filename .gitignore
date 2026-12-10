@@ -1,0 +1,13 @@
+# 빌드 산출물
+build/
+app/build/
+/target/
+rust/target/
+build-tmp/
+.gradle/
+local.properties
+*.log
+hs_err_pid*.log
+replay_pid*.log
+# 서명 키(app/mytape.keystore)는 GitHub 자동 빌드가 같은 키로 서명하도록 저장소에 둔다
+.attach_pid*

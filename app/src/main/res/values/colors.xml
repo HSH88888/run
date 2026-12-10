@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 앱 아이콘 바탕 — 카세트 그림(mytape-icon-4-flat)의 네이비를 실측한 값 -->
+    <color name="ic_launcher_background">#FF05154B</color>
+</resources>

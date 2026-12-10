@@ -1,0 +1,14 @@
+[package]
+name = "mytape-engine"
+version = "1.0.0"
+edition = "2021"
+description = "MyTape 판단 엔진 — 검색어 다듬기 + 유튜브 후보 고르기 (외부 크레이트 없음)"
+
+[lib]
+name = "mytape_engine"
+crate-type = ["staticlib", "rlib"]
+path = "src/lib.rs"
+
+[dependencies]
+
+[build-dependencies]
