@@ -108,6 +108,8 @@ data class UiState(
     val remain: Boolean = false,
     /** 숫자판에 보일 시간 */
     val shownMs: Long = 0L,
+    /** PORTRAIT LOCK 불 (지금 화면이 세로 고정) */
+    val portraitLock: Boolean = false,
     val durationMs: Long = 0L,
     val searching: Boolean = false,
     val listening: Boolean = false,
@@ -151,6 +153,10 @@ data class TapeActions(
     val onClearMessage: () -> Unit = {},
     /** 별 — 내 테이프에 꽂기/빼기 */
     val onStar: (Tape) -> Unit = {},
+    /** PORTRAIT LOCK 건반 */
+    val onPortraitLock: () -> Unit = {},
+    /** 화면 배치가 바뀌었다 — Rust 상태(고정 불 등)를 화면에 다시 옮긴다 */
+    val onRefresh: () -> Unit = {},
     /** 숫자판을 눌렀다 — 지난 시간 ↔ 남은 시간 */
     val onCounter: () -> Unit = {},
     /** 내 테이프 순서 바꾸기 — (곡 id, 지금 보이는 목록에서 옮길 자리) */

@@ -55,6 +55,11 @@ pub struct Deck {
     repeat: bool,
     /// 숫자판에 남은 시간을 보이는지 (숫자판을 누르면 바뀜, 카운터 불이 꺼진다)
     remain: bool,
+    /// PORTRAIT LOCK — 길쭉한 화면(폰·폴드 접은 화면)용, 넓은 화면(폴드 펼친 화면·태블릿)용 따로
+    lock_long: bool,
+    lock_square: bool,
+    /// 지금 화면이 길쭉한지 (layout 사건 때 비율로 판단)
+    screen_long: bool,
     /// 이번 곡 길이를 앱에 알렸는지 (곡마다 한 번)
     dur_told: bool,
     /// 랜덤 (SHUFFLE 버튼) — 다음 곡을 아직 안 들은 곡 중에서 무작위로
@@ -112,7 +117,8 @@ fn ids(s: Option<&&str>) -> Vec<String> {
 
 impl Deck {
     pub fn new() -> Self {
-        Deck { tz_offset_min: 9 * 60, bg_play: true, ..Default::default() }
+        // 길쭉한 화면은 처음엔 세로 고정, 넓은 화면은 돌아감
+        Deck { tz_offset_min: 9 * 60, bg_play: true, lock_long: true, ..Default::default() }
     }
 
     /// 사건 하나를 받아 할 일을 돌려준다
@@ -141,6 +147,10 @@ impl Deck {
                 }
                 if parts.len() >= 10 {
                     self.remain = flag(parts.get(8));
+                }
+                if parts.len() >= 12 {
+                    self.lock_long = flag(parts.get(9));
+                    self.lock_square = flag(parts.get(10));
                 }
                 self.rng = (now as u64) | 1;
             }
@@ -265,6 +275,9 @@ impl Deck {
                 let h = num(parts.get(2)) as f32;
                 let l = crate::layout::choose(w, h);
                 out.push("LAYOUT", &l.encode());
+                // 길쭉한 화면인지는 비율로 — 그 화면 종류의 PORTRAIT LOCK 을 따른다
+                self.screen_long = !crate::layout::allow_rotate(w, h);
+                out.push("ROTATE", if self.locked() { "0" } else { "1" });
             }
             // poll \t 위치ms \t 길이ms \t 재생중 \t 영상있음 \t 광고 \t now
             "poll" => self.poll(&parts, now, &mut out),
@@ -325,6 +338,17 @@ impl Deck {
                 self.note(now, if self.repeat { "한 곡 반복 켬" } else { "한 곡 반복 끔" });
             }
             // shuffle — SHUFFLE 버튼: 랜덤 켜고 끄기
+            // plock — PORTRAIT LOCK 건반: 지금 화면 종류의 세로 고정 켜고 끄기
+            "plock" => {
+                if self.screen_long {
+                    self.lock_long = !self.lock_long;
+                } else {
+                    self.lock_square = !self.lock_square;
+                }
+                out.push("PLOCK", &format!("{}\t{}", self.lock_long as u8, self.lock_square as u8));
+                out.push("ROTATE", if self.locked() { "0" } else { "1" });
+                self.note(now, if self.locked() { "세로 고정" } else { "세로 고정 풀림 — 기울이면 돌아감" });
+            }
             "shuffle" => {
                 self.shuffle = !self.shuffle;
                 self.history.clear();
@@ -421,7 +445,7 @@ impl Deck {
         out.push(
             "STATE",
             &format!(
-                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
                 counter,
                 self.dur,
                 self.playing as u8,
@@ -438,9 +462,15 @@ impl Deck {
                 self.remain as u8,
                 // 숫자판에 보일 시간 — 남은 시간이면 곡 길이에서 뺀다 (길이를 모르면 지난 시간)
                 if self.remain && self.dur > 0 { (self.dur - counter).max(0) } else { counter },
+                self.locked() as u8,
             ),
         );
         out.lines.join("\n")
+    }
+
+    /// 지금 화면에서 세로 고정인지
+    fn locked(&self) -> bool {
+        if self.screen_long { self.lock_long } else { self.lock_square }
     }
 
     fn load(&mut self, id: &str, now: i64, out: &mut Out) {
@@ -1009,6 +1039,26 @@ mod tests {
         d.handle(&format!("listen_end\t1\t{}", T0 + 9000));
         let out = d.handle(&format!("results\t1\t2\tB\tB,C\t{}", T0 + 10_000));
         assert!(actions(&out).contains(&"LOAD\tB".to_string()));
+    }
+
+    #[test]
+    fn portrait_lock_is_kept_per_screen_kind() {
+        let mut d = Deck::new();
+        // 폰(길쭉함): 처음엔 고정
+        let out = d.handle(&format!("layout\t411\t915\t{T0}"));
+        assert!(out.lines().any(|l| l == "ROTATE\t0"), "{out}");
+        assert_eq!(state(&out)[16], "1");
+        // 폴드 펼침(넓음): 처음엔 돌아감
+        let out = d.handle(&format!("layout\t750\t832\t{T0}"));
+        assert!(out.lines().any(|l| l == "ROTATE\t1"), "{out}");
+        // 펼친 화면에서 고정을 켠다
+        let out = d.handle(&format!("plock\t{T0}"));
+        assert!(out.lines().any(|l| l == "ROTATE\t0"));
+        assert!(out.lines().any(|l| l == "PLOCK\t1\t1"), "{out}");
+        // 접은 화면은 자기 설정(고정) 그대로, 풀면 접은 화면만 풀린다
+        d.handle(&format!("layout\t411\t915\t{T0}"));
+        let out = d.handle(&format!("plock\t{T0}"));
+        assert!(out.lines().any(|l| l == "PLOCK\t0\t1"), "{out}");
     }
 
     #[test]

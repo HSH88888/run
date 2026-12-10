@@ -192,12 +192,16 @@ class TapeStore(context: Context) {
 
     fun lastTapeId(): String? = prefs.getString(KEY_LAST, null)
 
-    fun rememberLast(id: String) {
-        prefs.edit().putString(KEY_LAST, id).apply()
+    /** 마지막에 듣던 곡 — 내 테이프(★)에 없어도 다시 켤 때 데크에 걸어 둔다 */
+    fun rememberLast(tape: Tape) {
+        prefs.edit().putString(KEY_LAST, tape.id).putString(KEY_LAST_TAPE, Tapes.encode(listOf(tape))).apply()
     }
+
+    fun lastTape(): Tape? = Tapes.decode(prefs.getString(KEY_LAST_TAPE, null)).firstOrNull()
 
     private companion object {
         const val KEY = "rack"
         const val KEY_LAST = "last"
+        const val KEY_LAST_TAPE = "last_tape"
     }
 }

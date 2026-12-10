@@ -70,6 +70,17 @@ fn fit(mode: &'static str, side: bool, bands: Vec<(f32, f32)>, box_w: f32, box_h
     Some(Layout { mode, side, photo_w, bands, score })
 }
 
+/// 화면이 이보다 길쭉하면(긴 쪽 ÷ 짧은 쪽) 돌려도 카세트가 너무 작아진다 — 세로로 고정
+pub const ROTATE_MAX_RATIO: f32 = 1.6;
+
+/// 화면 돌리기를 허락할지 — 일반 폰·폴드 접은 화면(약 2.2)은 세로 고정, 폴드 펼친 화면(약 1.1)·태블릿은 돌아감
+pub fn allow_rotate(w: f32, h: f32) -> bool {
+    if w <= 0.0 || h <= 0.0 {
+        return true;
+    }
+    w.max(h) / w.min(h) <= ROTATE_MAX_RATIO
+}
+
 /// 화면에 가장 알맞은 배치 고르기
 pub fn choose(w: f32, h: f32) -> Layout {
     let w = if w > 0.0 { w } else { 400.0 };
@@ -90,7 +101,9 @@ pub fn choose(w: f32, h: f32) -> Layout {
     for (mode, bands) in [("side", vec![FULL]), ("side_stack", stack.clone())] {
         let units_h = height_of(&bands);
         let photo_w = (side_h * PHOTO_W / units_h).min(w - RACK_MIN - 3.0 * PAD);
-        if photo_w < 240.0 {
+        // 작아도 후보에서 빼지 않는다 — 작아진 만큼은 fit 의 벌점이 깎는다
+        // (예전엔 240dp 미만이면 뺐더니, 더 작은 '아래 랙' 배치가 뽑혔다)
+        if photo_w <= 0.0 {
             continue;
         }
         // 랙이 늘 보이니 손잡이를 끌어 올릴 필요가 없다 — 덤.
@@ -140,6 +153,23 @@ mod tests {
     fn narrow_landscape_phone_still_works() {
         let l = choose(915.0, 411.0);
         assert!(l.photo_w > 0.0);
+    }
+
+    #[test]
+    fn phone_landscape_prefers_bigger_deck() {
+        // S25 를 가로로 (화면 분할처럼 세로 고정이 안 먹힐 때)
+        // 아래 랙 배치면 데크가 약 200dp — 옆 랙 배치가 더 크다
+        let l = choose(743.0, 352.0);
+        assert!(l.side, "{l:?}");
+        assert!(l.photo_w > 210.0, "{l:?}");
+    }
+
+    #[test]
+    fn rotation_by_screen_ratio() {
+        assert!(!allow_rotate(411.0, 915.0), "일반 폰·폴드 접은 화면은 세로 고정");
+        assert!(!allow_rotate(915.0, 411.0), "가로로 돌린 상태로 와도 같은 판단");
+        assert!(allow_rotate(750.0, 832.0), "폴드 펼친 화면은 돌아감");
+        assert!(allow_rotate(800.0, 1280.0), "태블릿은 돌아감");
     }
 
     #[test]

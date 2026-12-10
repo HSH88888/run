@@ -3,7 +3,7 @@ package com.hsh.mytape
 import android.content.Context
 import android.opengl.GLES30
 import android.opengl.GLSurfaceView
-import android.opengl.Matrix
+import android.opengl.GLUtils
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
@@ -14,44 +14,58 @@ import javax.microedition.khronos.opengles.GL10
  * 카세트 데크를 진짜 3D 로 그린다 (OpenGL ES 3.0).
  *
  * 좌표는 사진 픽셀 그대로다: 941×1672, 가운데가 원점, +z 가 화면 쪽.
- *  · 앞면은 `deck_base.jpg` 사진 그대로(빛을 받지 않는다 — 평소 화면이 지금과 똑같다)
- *  · 본체 옆·위·아래는 `metal_even.jpg` 브러시드 메탈에 실시간 조명
+ *  · 앞면은 **DeckFace 가 구운 한 장**(사진 + 글자 + 버튼 + 배지) — 빛을 받지 않는다
+ *  · 본체 옆·위·아래는 `metal_even` 브러시드 메탈에 실시간 조명
  *  · 카세트는 앞면에서 40단위 들어간 홈 안에 앉고, 테이프 창은 다시 60단위 파인 우물
- *  · 테이프 팩·허브는 우물 안 실제 깊이, 유리창은 스페큘러 반사
+ *  · 테이프 팩·허브는 우물 안 실제 깊이에서 60fps 로 돈다, 유리창은 스페큘러 반사
  *
- * 회전은 [TiltMath] 가 만든 pitch/roll(-1..1)로 들어온다.
+ * 회전은 [TiltMath] 가 만든 pitch/roll(-1..1)로 들어오고, 행렬은 [DeckCam] 한 곳에서 만든다 —
+ * 터치 역투영도 같은 행렬을 쓰므로 글자·버튼이 화면에서 어디에 있든 손가락과 정확히 맞는다.
  */
 class Deck3DView(context: Context) : GLSurfaceView(context) {
 
     private val renderer = DeckRenderer(context.applicationContext)
 
-    /** 위/아래·좌/우 기울기 (-1..1). 화면 쪽에서 계속 바꿔 넣는다 */
-    @Volatile var pitch = 0f
-    @Volatile var roll = 0f
-
-    /** 지금 면 (true = B면) */
-    @Volatile var sideB = false
-
-    /** 테이프가 도는 각도 (도) */
-    @Volatile var spinLeft = 0f
-    @Volatile var spinRight = 0f
-
-    /** 감긴 양에 따른 릴 반지름 */
-    @Volatile var radiusLeft = 120f
-    @Volatile var radiusRight = 120f
+    /** 위/아래·좌/우 기울기 (-1..1) */
+    @Volatile private var pitch = 0f
+    @Volatile private var roll = 0f
+    @Volatile private var spinLeft = 0f
+    @Volatile private var spinRight = 0f
+    @Volatile private var radiusLeft = 120f
+    @Volatile private var radiusRight = 120f
 
     init {
         setEGLContextClientVersion(3)
         setEGLConfigChooser(8, 8, 8, 8, 16, 0)
+        // 기울면 화면 귀퉁이에 데크 바깥이 보인다 — 검정 대신 앱의 금속 바탕이 비치게
+        holder.setFormat(android.graphics.PixelFormat.TRANSLUCENT)
         preserveEGLContextOnPause = true
         setRenderer(renderer)
         renderMode = RENDERMODE_WHEN_DIRTY
     }
 
-    fun requestDraw() = requestRender()
+    /**
+     * 화면 층(자이로·릴)이 매 프레임 넘긴다. 값이 실제로 바뀐 때만 다시 그린다 —
+     * 가만히 있는 화면에서 60fps 로 배터리를 쓰지 않게.
+     */
+    fun update(p: Float, r: Float, sl: Float, sr: Float, rl: Float, rr: Float) {
+        val changed = p != pitch || r != roll || sl != spinLeft || sr != spinRight ||
+            rl != radiusLeft || rr != radiusRight
+        if (!changed) return
+        pitch = p
+        roll = r
+        spinLeft = sl
+        spinRight = sr
+        radiusLeft = rl
+        radiusRight = rr
+        renderer.setState(p, r, sl, sr, rl, rr)
+        requestRender()
+    }
 
-    override fun onDetachedFromWindow() {
-        super.onDetachedFromWindow()
+    /** 글자·버튼을 구운 앞면 한 장을 텍스처로 올린다 (바뀔 때만) */
+    fun postFace(face: DeckFace) {
+        renderer.setFace(face)
+        requestRender()
     }
 
     // ------------------------------------------------------------------ 그리기
@@ -160,7 +174,7 @@ class Deck3DView(context: Context) : GLSurfaceView(context) {
         private var vbo = 0
         private val groups = ArrayList<Group>()
         private val tex = IntArray(6)
-        private val TEX_BASE = 0
+        private val TEX_FACE = 0
         private val TEX_METAL = 1
         private val TEX_PACK = 2
         private val TEX_HUB_L = 3
@@ -170,61 +184,69 @@ class Deck3DView(context: Context) : GLSurfaceView(context) {
         private val proj = FloatArray(16)
         private val view = FloatArray(16)
         private val model = FloatArray(16)
-        private val tmp = FloatArray(16)
-        private val eye = floatArrayOf(0f, 0f, CAMERA_Z)
-
-        private val rotX = FloatArray(16)
-        private val rotY = FloatArray(16)
+        private val eye = floatArrayOf(0f, 0f, DeckCam.CAMERA_Z)
 
         private var w = 1
         private var h = 1
         private var ready = false
 
         // 매 프레임 바뀌는 값 (뷰에서 넘겨받는다)
-        var pitch = 0f
-        var roll = 0f
-        var sideB = false
-        var spinL = 0f
-        var spinR = 0f
-        var rL = 120f
-        var rR = 120f
+        private var pitch = 0f
+        private var roll = 0f
+        private var spinL = 0f
+        private var spinR = 0f
+        private var rL = 120f
+        private var rR = 120f
+
+        // 앞면 한 장 — 바뀔 때만 다시 올린다
+        @Volatile private var face: DeckFace? = null
+        @Volatile private var faceDirty = false
+        @Volatile private var faceError = 0
+
+        fun setState(p: Float, r: Float, sl: Float, sr: Float, rl: Float, rr: Float) {
+            pitch = p
+            roll = r
+            spinL = sl
+            spinR = sr
+            rL = rl
+            rR = rr
+        }
+
+        fun setFace(f: DeckFace) {
+            face = f
+            faceDirty = true
+        }
 
         override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
             prog = glInit()
             vbo = buildGeometry()
-            loadTextures()
+            tex[TEX_FACE] = 0      // 컨텍스트가 새로 만들어졌다 — 앞면은 다시 올린다
+            loadStaticTextures()
+            faceDirty = true
             ready = true
             GLES30.glEnable(GLES30.GL_DEPTH_TEST)
             GLES30.glDepthFunc(GLES30.GL_LEQUAL)
-            GLES30.glClearColor(0f, 0f, 0f, 1f)
+            GLES30.glClearColor(0f, 0f, 0f, 0f)
         }
 
         override fun onSurfaceChanged(gl: GL10?, width: Int, height: Int) {
             w = width
             h = height
             GLES30.glViewport(0, 0, width, height)
-            val aspect = width.toFloat() / height.toFloat()
-            Matrix.perspectiveM(proj, 0, VIEW_DEG, aspect, 100f, 20000f)
-            Matrix.setLookAtM(view, 0, 0f, 0f, CAMERA_Z, 0f, 0f, 0f, 0f, 1f, 0f)
-        }
-
-        fun setState(pitch: Float, roll: Float, sideB: Boolean, sl: Float, sr: Float, rl: Float, rr: Float) {
-            this.pitch = pitch
-            this.roll = roll
-            this.sideB = sideB
-            this.spinL = sl
-            this.spinR = sr
-            this.rL = rl
-            this.rR = rr
         }
 
         override fun onDrawFrame(gl: GL10?) {
             GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT or GLES30.GL_DEPTH_BUFFER_BIT)
             if (!ready) return
 
-            Matrix.setIdentityM(model, 0)
-            Matrix.rotateM(model, 0, -pitch * MAX_DEG, 1f, 0f, 0f)   // 위로 들면 윗면이 뒤로
-            Matrix.rotateM(model, 0, roll * MAX_DEG, 0f, 1f, 0f)     // 오른쪽을 들면 오른면이 뒤로
+            if (faceDirty) {
+                faceDirty = false
+                uploadFace()
+            }
+
+            DeckCam.model(pitch, roll, model)
+            DeckCam.proj(w.toFloat() / h.toFloat(), proj)
+            DeckCam.view(view)
 
             GLES30.glUseProgram(prog)
             GLES30.glUniformMatrix4fv(uProj, 1, false, proj, 0)
@@ -248,6 +270,7 @@ class Deck3DView(context: Context) : GLSurfaceView(context) {
 
             for (g in groups) {
                 if (g.count == 0) continue
+                if (g.tex == TEX_FACE && tex[TEX_FACE] == 0) continue   // 아직 앞면이 안 왔다
                 GLES30.glUniform1i(uLit, if (g.lit) 1 else 0)
                 var rot = 0f
                 if (g.reel == 1) rot = Math.toRadians(spinL.toDouble()).toFloat()
@@ -278,6 +301,35 @@ class Deck3DView(context: Context) : GLSurfaceView(context) {
             }
             GLES30.glDisable(GLES30.GL_BLEND)
         }
+
+        // 앞면 텍스처 올리기/갱신 — 그리는 쪽과 같은 잠금을 잡아 찢긴 그림이 올라가지 않게
+        private fun uploadFace() {
+            val f = face ?: return
+            synchronized(f.lock) {
+                try {
+                    if (tex[TEX_FACE] == 0) {
+                        val ids = IntArray(1)
+                        GLES30.glGenTextures(1, ids, 0)
+                        tex[TEX_FACE] = ids[0]
+                        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, ids[0])
+                        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
+                        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
+                        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
+                        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
+                        GLUtils.texImage2D(GLES30.GL_TEXTURE_2D, 0, f.bitmap, 0)
+                    } else {
+                        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, tex[TEX_FACE])
+                        GLUtils.texSubImage2D(GLES30.GL_TEXTURE_2D, 0, 0, 0, f.bitmap)
+                    }
+                } catch (t: Throwable) {
+                    faceError++
+                    DebugLog.add("3D 앞면 텍스처 올리기 실패: ${t.message}")
+                }
+            }
+        }
+
+        /** 이번에 실패한 횟수 (시험에서 확인) */
+        fun faceErrors(): Int = faceError
 
         // -------------------------------------------------------------- 초기화
         private fun glInit(): Int {
@@ -316,10 +368,10 @@ class Deck3DView(context: Context) : GLSurfaceView(context) {
             return s
         }
 
-        private fun loadTextures() {
-            val ids = intArrayOf(TEX_BASE, TEX_METAL, TEX_PACK, TEX_HUB_L, TEX_HUB_R, TEX_GLASS)
+        private fun loadStaticTextures() {
+            val ids = intArrayOf(TEX_METAL, TEX_PACK, TEX_HUB_L, TEX_HUB_R, TEX_GLASS)
             val res = intArrayOf(
-                R.drawable.deck_base, R.drawable.metal_even, R.drawable.pack,
+                R.drawable.metal_even, R.drawable.pack,
                 R.drawable.hub_l, R.drawable.hub_r, R.drawable.glass,
             )
             for (i in ids.indices) {
@@ -359,7 +411,7 @@ class Deck3DView(context: Context) : GLSurfaceView(context) {
             fun u(px: Float) = px / W
             fun tv(py: Float) = py / H
 
-            // 앞면 조각 하나 (사진의 일부를 그대로)
+            // 앞면 조각 하나 (구운 한 장의 일부를 그대로)
             fun photoQuad(
                 g: Group, x0: Float, x1: Float, y0: Float, y1: Float, z: Float,
             ) {
@@ -377,15 +429,14 @@ class Deck3DView(context: Context) : GLSurfaceView(context) {
                 }
             }
 
-            val mFront = floatArrayOf(1f, 1f, 1f, 1f)
+            val front = { Group(0, 0, TEX_FACE, false, floatArrayOf(1f, 1f, 1f, 1f), false) }
             val metalCol = floatArrayOf(1f, 1f, 1f, 1f)
-            val darkCol = floatArrayOf(1f, 1f, 1f, 1f)
 
             // ---- 앞면 (카세트 홈 BAY 를 뺀 네 조각) ----
-            photoQuad(Group(0, 0, TEX_BASE, false, mFront, false), 0f, W, 0f, BAY_Y0, 0f)
-            photoQuad(Group(0, 0, TEX_BASE, false, mFront, false), 0f, W, BAY_Y1, H, 0f)
-            photoQuad(Group(0, 0, TEX_BASE, false, mFront, false), 0f, BAY_X0, BAY_Y0, BAY_Y1, 0f)
-            photoQuad(Group(0, 0, TEX_BASE, false, mFront, false), BAY_X1, W, BAY_Y0, BAY_Y1, 0f)
+            photoQuad(front(), 0f, W, 0f, BAY_Y0, 0f)
+            photoQuad(front(), 0f, W, BAY_Y1, H, 0f)
+            photoQuad(front(), 0f, BAY_X0, BAY_Y0, BAY_Y1, 0f)
+            photoQuad(front(), BAY_X1, W, BAY_Y0, BAY_Y1, 0f)
 
             // ---- 본체 옆·위·아래 (금속, 두께 DEPTH) ----
             val zf = 0f
@@ -477,10 +528,10 @@ class Deck3DView(context: Context) : GLSurfaceView(context) {
 
             // ---- 카세트 앞면 (창 WIN 을 뺀 네 조각, 조금 더 들어가 있다) ----
             val cz = cassetteZ - 1f
-            photoQuad(Group(0, 0, TEX_BASE, false, mFront, false), CASS_X0, CASS_X1, CASS_Y0, WIN_Y0, cz)
-            photoQuad(Group(0, 0, TEX_BASE, false, mFront, false), CASS_X0, CASS_X1, WIN_Y1, CASS_Y1, cz)
-            photoQuad(Group(0, 0, TEX_BASE, false, mFront, false), CASS_X0, WIN_X0, WIN_Y0, WIN_Y1, cz)
-            photoQuad(Group(0, 0, TEX_BASE, false, mFront, false), WIN_X1, CASS_X1, WIN_Y0, WIN_Y1, cz)
+            photoQuad(front(), CASS_X0, CASS_X1, CASS_Y0, WIN_Y0, cz)
+            photoQuad(front(), CASS_X0, CASS_X1, WIN_Y1, CASS_Y1, cz)
+            photoQuad(front(), CASS_X0, WIN_X0, WIN_Y0, WIN_Y1, cz)
+            photoQuad(front(), WIN_X1, CASS_X1, WIN_Y0, WIN_Y1, cz)
 
             // ---- 테이프 창 우물 ----
             val wellBack = cz - WIN_Z
@@ -529,17 +580,17 @@ class Deck3DView(context: Context) : GLSurfaceView(context) {
             // ---- 테이프 (우물 안 실제 깊이) ----
             add(Group(0, 0, TEX_PACK, false, floatArrayOf(1f, 1f, 1f, 1f), true, 1,
                 floatArrayOf(x(REEL_X0), y(REEL_Y), wellBack + 14f))) {
-                discQuad(v, x(REEL_X0), y(REEL_Y), wellBack + 14f, 120f, RING_UV)
+                discQuad(v, x(REEL_X0), y(REEL_Y), wellBack + 14f, 120f)
             }
             add(Group(0, 0, TEX_PACK, false, floatArrayOf(1f, 1f, 1f, 1f), true, 2,
                 floatArrayOf(x(REEL_X1), y(REEL_Y), wellBack + 14f))) {
-                discQuad(v, x(REEL_X1), y(REEL_Y), wellBack + 14f, 120f, RING_UV)
+                discQuad(v, x(REEL_X1), y(REEL_Y), wellBack + 14f, 120f)
             }
             add(Group(0, 0, TEX_HUB_L, false, floatArrayOf(1f, 1f, 1f, 1f), true, 1)) {
-                discQuad(v, x(REEL_X0), y(REEL_Y), wellBack + 14.6f, HUB_R, FULL_UV)
+                discQuad(v, x(REEL_X0), y(REEL_Y), wellBack + 14.6f, HUB_R)
             }
             add(Group(0, 0, TEX_HUB_R, false, floatArrayOf(1f, 1f, 1f, 1f), true, 2)) {
-                discQuad(v, x(REEL_X1), y(REEL_Y), wellBack + 14.6f, HUB_R, FULL_UV)
+                discQuad(v, x(REEL_X1), y(REEL_Y), wellBack + 14.6f, HUB_R)
             }
 
             // ---- 유리 ----
@@ -572,21 +623,15 @@ class Deck3DView(context: Context) : GLSurfaceView(context) {
             return ids[0]
         }
 
-        private fun discQuad(
-            v: ArrayList<Float>, cx: Float, cy: Float, z: Float, r: Float, fullUv: Boolean,
-        ) {
-            val u0 = 0f
-            val v0 = 0f
-            val u1 = 1f
-            val v1 = 1f
+        private fun discQuad(v: ArrayList<Float>, cx: Float, cy: Float, z: Float, r: Float) {
             val p00 = floatArrayOf(cx - r, cy + r, z)
             val p10 = floatArrayOf(cx + r, cy + r, z)
             val p11 = floatArrayOf(cx + r, cy - r, z)
             val p01 = floatArrayOf(cx - r, cy - r, z)
-            val t00 = floatArrayOf(u0, v0)
-            val t10 = floatArrayOf(u1, v0)
-            val t11 = floatArrayOf(u1, v1)
-            val t01 = floatArrayOf(u0, v1)
+            val t00 = floatArrayOf(0f, 0f)
+            val t10 = floatArrayOf(1f, 0f)
+            val t11 = floatArrayOf(1f, 1f)
+            val t01 = floatArrayOf(0f, 1f)
             val n = floatArrayOf(0f, 0f, 1f)
             for (idx in intArrayOf(0, 1, 2, 0, 2, 3)) {
                 val p = arrayOf(p00, p10, p11, p01)[idx]
@@ -601,9 +646,6 @@ class Deck3DView(context: Context) : GLSurfaceView(context) {
     companion object {
         const val W = 941f
         const val H = 1672f
-        const val CAMERA_Z = 3620f
-        const val VIEW_DEG = 26f
-        const val MAX_DEG = 20f
 
         const val BAY_X0 = 86f
         const val BAY_X1 = 858f
@@ -629,9 +671,6 @@ class Deck3DView(context: Context) : GLSurfaceView(context) {
         const val BAY_Z = 40f
         const val WIN_Z = 60f
         const val DEPTH = 120f
-
-        private val RING_UV = true
-        private val FULL_UV = true
 
         private val LIGHTS_DIR = floatArrayOf(
             -0.5f, 0.8f, 1.0f,
@@ -665,7 +704,7 @@ object GL {
         GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
         GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
         GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
-        android.opengl.GLUtils.texImage2D(GLES30.GL_TEXTURE_2D, 0, bmp, 0)
+        GLUtils.texImage2D(GLES30.GL_TEXTURE_2D, 0, bmp, 0)
         GLES30.glGenerateMipmap(GLES30.GL_TEXTURE_2D)
         bmp.recycle()
         return ids[0]

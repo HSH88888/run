@@ -33,6 +33,7 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -50,6 +51,8 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
@@ -106,88 +109,12 @@ import kotlin.math.roundToInt
  *   PLAY 위 주황 줄. 오른쪽 아래 글자는 "MADE IN HSH".
  */
 
-private const val PHOTO_W = 941f
-private const val PHOTO_H = 1672f
-
 /** 사진의 가로 띠 — 펼친 세로 화면에서는 띠별로 나눠 쌓는다 */
 private class Band(val top: Float, val bottom: Float) {
     val height get() = bottom - top
 }
 
-private val FULL = Band(0f, PHOTO_H)
-private val SEARCH = Band(24f, 268f)   // 맨 위 BACKGROUND·FULL SCREEN 건반 포함
-private val DECK = Band(290f, 1142f)
-private val KEYS = Band(1168f, 1482f)
-
-/** 사진 속 물건들의 자리 (x, y, 폭, 높이) */
-private class Spot(val x: Float, val y: Float, val w: Float, val h: Float)
-
-// 라벨 제목 — 라벨 폭을 거의 다 쓴다 (긴 제목도 더 많이 보이게)
-private val TITLE = Spot(165f, 452f, 611f, 50f)
-private val SEARCH_PILL = Spot(56f, 146f, 724f, 98f)   // 돋보기~마이크 앞까지 — 어디를 눌러도 자판이 열린다
-private val SEARCH_TEXT = Spot(168f, 150f, 562f, 90f)
-private val SEARCH_ICON = Spot(78f, 150f, 82f, 90f)
-private val CLEAR_X = Spot(732f, 168f, 50f, 56f)
-private val MIC = Spot(782f, 146f, 76f, 98f)
-// RESET 자리 → REPEAT · SHUFFLE 버튼 (글자까지 누르는 자리), 버튼 가운데 LED
-// 카운터 줄: 원래 RESET 자리에 REPEAT 하나 (버튼+글자를 누르는 자리), 버튼 가운데 LED
-private val REPEAT_BTN = Spot(672f, 1036f, 140f, 60f)
-private val REPEAT_LED = Offset(701f, 1062f)
-private val COUNTER_LABEL = Spot(100f, 1036f, 170f, 60f)
-// 맨 위 건반 3개 — 같은 크기, 양쪽 여백 같게
-private val KEY_BG = Spot(55f, 38f, 262f, 76f)
-private val KEY_FS = Spot(339f, 38f, 262f, 76f)
-private val KEY_SH = Spot(623f, 38f, 262f, 76f)
-private val MADE_IN = Spot(736f, 1566f, 170f, 56f)
-// 3D 배지 — SHUFFLE 건반 오른쪽 좁은 금속 자리 (사진 맨 위 오른쪽 구석)
-private val TILT_BADGE = Spot(880f, 28f, 58f, 62f)
-private val COUNTER_WINDOW = Spot(340f, 1032f, 262f, 72f)
-private val LED = Offset(135f, 1066f)
-private val COUNTER_CELLS = listOf(349f to 397f, 404f to 452f, 483f to 532f, 537f to 586f)
-private const val COUNTER_TOP = 1040f
-private const val COUNTER_BOTTOM = 1097f
-// 릴 — 가운데, 흰 바퀴(허브) 반지름, 감긴 테이프 최소·최대 반지름 (사진 단위)
-private val REEL_CENTERS = listOf(Offset(312.5f, 660f), Offset(627.5f, 660f))
-private const val HUB_R = 80f
-private const val PACK_MIN = 82f
-private const val PACK_MAX = 150f
-/** 테이프 선속도 (사진 단위/초) — 진짜 카세트 4.76cm/s 를 사진 크기로 옮긴 값 */
-private const val TAPE_SPEED = 355f
-/** 한 면 길이 — Rust 와 같다 */
-private const val SIDE_MS = 60f * 60f * 1000f
-// 릴이 보이는 창 (감긴 테이프는 이 안에서만 보인다)
-private const val SLOT_L = 235f
-private const val SLOT_T = 583f
-private const val SLOT_R = 705f
-private const val SLOT_B = 737f
-private const val SLOT_CORNER = 76f
-private val GLASS = Spot(392f, 622f, 156f, 76f)
-// B면일 때 덮는 자리 — 왼쪽 네모 배지
-private val SIDE_BADGE = Spot(146f, 600f, 52f, 54f)
-/** 플립 숫자판 가운데 이음매 (칸 높이 비율) */
-private const val FLIP_SEAM = 0.47f
-
-/** 감긴 양 → 왼쪽·오른쪽 테이프 반지름. 넓이가 테이프 길이에 비례하니 반지름은 제곱근으로 */
-private fun packRadii(tapeMs: Long, sideB: Boolean): Pair<Float, Float> {
-    val f = (tapeMs / SIDE_MS).coerceIn(0f, 1f)
-    val span = PACK_MAX * PACK_MAX - PACK_MIN * PACK_MIN
-    val supply = kotlin.math.sqrt(PACK_MIN * PACK_MIN + (1f - f) * span)
-    val take = kotlin.math.sqrt(PACK_MIN * PACK_MIN + f * span)
-    // A면: 왼쪽 → 오른쪽으로 감긴다. B면: 반대로
-    return if (sideB) take to supply else supply to take
-}
-
-private enum class KeyId { REW, PLAY, PAUSE, STOP, FF }
-
-private class KeySpot(val id: KeyId, val key: Spot, val lit: Spot)
-
-private val KEY_SPOTS = listOf(
-    KeySpot(KeyId.REW, Spot(55f, 1232f, 160f, 210f), Spot(86f, 1299f, 104f, 71f)),     // PREV ⏮
-    KeySpot(KeyId.PLAY, Spot(228f, 1232f, 162f, 210f), Spot(278f, 1296f, 73f, 75f)),
-    KeySpot(KeyId.PAUSE, Spot(400f, 1232f, 160f, 210f), Spot(448f, 1297f, 70f, 73f)),
-    KeySpot(KeyId.STOP, Spot(572f, 1232f, 156f, 210f), Spot(616f, 1299f, 69f, 70f)),
-    KeySpot(KeyId.FF, Spot(740f, 1232f, 148f, 210f), Spot(764f, 1299f, 101f, 71f)),    // NEXT ⏭
-)
+// 사진 위의 자리(Spot)·건반·릴 좌표는 DeckLayout.kt 에 있다 — 3D 텍스처·터치와 같은 숫자를 쓴다.
 
 /** 사진 그림들 — 한 번만 읽는다 */
 private class DeckImages(
@@ -263,19 +190,22 @@ fun PhotoTapeScreen(state: UiState, actions: TapeActions, query: String, live: B
     BoxWithConstraints(Modifier.fillMaxSize().photoMetal(images)) {
         // 화면 비율에 맞는 배치는 Rust 판단 엔진이 고른다 (사진 한 장 / 띠 쌓기 / 오른쪽 랙 …)
         val plan = remember(maxWidth, maxHeight) { Brain.layout(maxWidth.value, maxHeight.value) }
-        // 3D 데크는 사진 전체를 한 덩어리로 돌려야 하므로 띠를 나누지 않는다
+        // 3D 데크는 사진 전체를 한 덩어리로(글자까지 구워서) 돌려야 하므로 띠를 나누지 않는다
         val gl3d = tilt != null && tilt.supported
         val bands = if (gl3d) listOf(Band(0f, PHOTO_H)) else plan.bands.map { Band(it.first, it.second) }
         val units = bands.sumOf { it.height.toDouble() }.toFloat()
         // 위 시계줄·아래 버튼줄은 FULL SCREEN 건반만 정한다 (가로에서도 억지로 숨기지 않는다)
         SystemBars(hidden = state.fullScreen, fullScreenKey = state.fullScreen)
+        // 세로 고정은 Rust 가 판단 (화면 비율로 길쭉한지 + 그 화면 종류의 PORTRAIT LOCK).
+        // 화면 크기가 바뀔 때마다(접기·펼치기) Rust 상태를 다시 읽어 그 화면의 고정 여부를 매번 다시 건다
+        LaunchedEffect(plan) { actions.onRefresh() }
         if (plan.side) {
             // 데크(사진)를 화면 높이에 딱 맞추고, 바로 옆에 접은 화면과 같은 랙(금속 판 + 목록)을 붙인다.
             // 바탕은 전부 데크와 같은 금속 결 — 이음매·빈 곳이 보이지 않게
             val w = min(maxHeight.value * PHOTO_W / units, maxWidth.value * 0.62f).dp
             Row(Modifier.fillMaxSize().photoMetal(images, even = true)) {
                 Column(
-                    Modifier.fillMaxHeight().width(w).then(if (gl3d) Modifier else Modifier.deckTilt(tilt)),
+                    Modifier.fillMaxHeight().width(w),
                     verticalArrangement = Arrangement.Center,
                     horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
@@ -312,7 +242,7 @@ fun PhotoTapeScreen(state: UiState, actions: TapeActions, query: String, live: B
                     contentAlignment = Alignment.Center,
                 ) {
                     val w = min(min(maxWidth.value, plan.photoW + 1f), maxHeight.value * PHOTO_W / units).dp
-                    Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = if (gl3d) Modifier else Modifier.deckTilt(tilt)) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
                         bands.forEach { PhotoBand(it, w, images, state, actions, query, spin, tilt) }
                     }
                 }
@@ -325,88 +255,18 @@ fun PhotoTapeScreen(state: UiState, actions: TapeActions, query: String, live: B
     }
 }
 
-/** 3D 데크 — GL 로 그리는 실제 메쉬. 자세·테이프 상태를 매 프레임 넘긴다 */
+/** 화면 돌리기 허락/세로 고정 (허락이면 폰의 '자동 회전'이 꺼져 있어도 기울이는 대로 돈다) */
 @Composable
-private fun Deck3D(state: UiState, tilt: Tilt3D, spin: Spin, modifier: Modifier) {
-    val ctx = LocalContext.current
-    val view = remember { Deck3DView(ctx) }
-    AndroidView(factory = { view }, modifier = modifier)
-    LaunchedEffect(view) {
-        var last = 0L
-        while (true) {
-            withFrameNanos { t ->
-                view.pitch = tilt.pitchOrZero()
-                view.roll = tilt.rollOrZero()
-                view.sideB = state.sideB
-                view.spinLeft = spin.left
-                view.spinRight = spin.right
-                val (rl, rr) = packRadii(state.tapeMs, state.sideB)
-                view.radiusLeft = rl
-                view.radiusRight = rr
-                if (t != last) view.requestDraw()
-                last = t
-            }
-        }
+private fun Rotation(allow: Boolean) {
+    val view = androidx.compose.ui.platform.LocalView.current
+    LaunchedEffect(allow) {
+        var ctx = view.context
+        while (ctx is android.content.ContextWrapper && ctx !is android.app.Activity) ctx = ctx.baseContext
+        val activity = ctx as? android.app.Activity ?: return@LaunchedEffect
+        val want = if (allow) android.content.pm.ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR
+        else android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+        if (activity.requestedOrientation != want) activity.requestedOrientation = want
     }
-}
-
-/**
- * 데크 전체를 자이로에 맞춰 살짝 기울인다 — 화면(사진) 평면을 3D 로 돌리는 것이라
- * 위로 들면 윗면이, 옆으로 들면 옆면이 보인다. 카메라 거리는 데크 높이의 2.6배(은은한 원근).
- */
-@Composable
-private fun Modifier.deckTilt(tilt: Tilt3D?): Modifier {
-    if (tilt == null) return this
-    return this.graphicsLayer {
-        rotationX = tilt.pitchOrZero() * Tilt3DLook.MAX_DEG
-        rotationY = tilt.rollOrZero() * Tilt3DLook.MAX_DEG
-        scaleX = Tilt3DLook.SCALE
-        scaleY = Tilt3DLook.SCALE
-        cameraDistance = (Tilt3DLook.CAMERA * size.height).coerceAtLeast(1f)
-    }
-}
-
-/** 작은 3D 배지 — 누르면 지금 자세가 정면 0°, 길게 누르면 3D 켜기/끄기 */
-@OptIn(ExperimentalFoundationApi::class)
-@Composable
-private fun TiltBadge(modifier: Modifier, tilt: Tilt3D, pxPerUnit: Float) {
-    val on = tilt.enabled
-    val ready = tilt.ready
-    val paint = remember {
-        android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
-            textAlign = android.graphics.Paint.Align.CENTER
-            typeface = android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL)
-        }
-    }
-    Box(
-        modifier
-            .drawBehind {
-                val s = pxPerUnit
-                drawRoundRect(Color.Black.copy(alpha = 0.45f), cornerRadius = CornerRadius(11f * s))
-                drawRoundRect(
-                    if (on) Palette.amber.copy(alpha = 0.8f) else Color(0xFF6E6A63).copy(alpha = 0.7f),
-                    cornerRadius = CornerRadius(11f * s),
-                    style = Stroke(1.4f * s),
-                )
-                paint.textSize = 21f * s
-                paint.color = (if (on) Palette.amber else Color(0xFF9C968C)).toArgb()
-                val fm = paint.fontMetrics
-                drawContext.canvas.nativeCanvas.drawText(
-                    "3D", size.width / 2f, size.height / 2f - 2f * s - (fm.ascent + fm.descent) / 2f, paint,
-                )
-                if (on && ready) {
-                    drawCircle(Palette.amberHot, 2.8f * s, Offset(size.width / 2f, size.height - 11f * s))
-                }
-            }
-            .combinedClickable(
-                interactionSource = remember { MutableInteractionSource() },
-                indication = null,
-                onLongClick = { tilt.toggle() },
-            ) {
-                // 꺼져 있으면 켜면서 기준을 잡고, 켜져 있으면 지금 자세를 새 정면으로
-                if (tilt.enabled) tilt.zero() else tilt.enable(true)
-            },
-    )
 }
 
 /** 상태바·내비게이션 바 숨기기 — 가로 펼침이거나 FULL SCREEN 이 켜져 있을 때 */
@@ -521,19 +381,15 @@ private fun PhotoBand(
     }
 
     val gl3d = tilt != null && tilt.supported
+
     Box(Modifier.width(width).height(height)) {
-        // 3D — 진짜 메쉬를 GL 로 그린다 (아래 Canvas 는 2D 일 때만)
         if (gl3d) {
-            Deck3D(state, tilt!!, spin, Modifier.fillMaxSize())
-        }
+            // 진짜 3D — 앞면 한 장에 글자까지 구워서 본체와 함께 돈다 (Deck3D)
+            Deck3D(state, tilt!!, spin, actions, query, Modifier.fillMaxSize())
+        } else {
         // 바탕 사진 + 릴 + LED
-        if (!gl3d) Canvas(Modifier.fillMaxSize()) {
+        Canvas(Modifier.fillMaxSize()) {
             val s = size.width / PHOTO_W
-            // 자이로 기울기 — 안쪽(카세트·릴)이 유리창보다 깊게 밀린다 (사진 단위)
-            val tiltP = tilt?.pitchOrZero() ?: 0f
-            val tiltR = tilt?.rollOrZero() ?: 0f
-            val shiftX = tiltR * Tilt3DLook.MAX_SHIFT
-            val shiftY = -tiltP * Tilt3DLook.MAX_SHIFT
             drawImage(
                 images.base,
                 srcOffset = IntOffset(0, band.top.roundToInt()),
@@ -545,12 +401,12 @@ private fun PhotoBand(
                 val top = band.top
                 val (rl, rr) = packRadii(state.tapeMs, state.sideB)
                 val angles = listOf(spin.left, spin.right)
-                fun disc(img: ImageBitmap, c: Offset, r: Float, angle: Float, dx: Float = 0f, dy: Float = 0f) {
-                    val center = Offset((c.x + dx) * s, (c.y + dy - top) * s)
+                fun disc(img: ImageBitmap, c: Offset, r: Float, angle: Float) {
+                    val center = Offset(c.x * s, (c.y - top) * s)
                     rotate(angle, pivot = center) {
                         drawImage(
                             img,
-                            dstOffset = IntOffset(((c.x + dx - r) * s).roundToInt(), ((c.y + dy - top - r) * s).roundToInt()),
+                            dstOffset = IntOffset(((c.x - r) * s).roundToInt(), ((c.y - top - r) * s).roundToInt()),
                             dstSize = IntSize((2 * r * s).roundToInt(), (2 * r * s).roundToInt()),
                             filterQuality = FilterQuality.High,
                         )
@@ -566,41 +422,19 @@ private fun PhotoBand(
                     )
                 }
                 clipPath(slot) {
-                    disc(images.pack, REEL_CENTERS[0], rl, angles[0], shiftX, shiftY)
-                    disc(images.pack, REEL_CENTERS[1], rr, angles[1], shiftX, shiftY)
+                    disc(images.pack, REEL_CENTERS[0], rl, angles[0])
+                    disc(images.pack, REEL_CENTERS[1], rr, angles[1])
                 }
                 // 2) 흰 바퀴(허브)
-                disc(images.hubs[0], REEL_CENTERS[0], HUB_R, angles[0], shiftX, shiftY)
-                disc(images.hubs[1], REEL_CENTERS[1], HUB_R, angles[1], shiftX, shiftY)
-                // 3) 가운데 유리 창 — 얕게만 따라온다
+                disc(images.hubs[0], REEL_CENTERS[0], HUB_R, angles[0])
+                disc(images.hubs[1], REEL_CENTERS[1], HUB_R, angles[1])
+                // 3) 가운데 유리 창
                 drawImage(
                     images.glass,
-                    dstOffset = IntOffset(
-                        ((GLASS.x + shiftX * Tilt3DLook.GLASS_SHIFT) * s).roundToInt(),
-                        ((GLASS.y + shiftY * Tilt3DLook.GLASS_SHIFT - top) * s).roundToInt(),
-                    ),
+                    dstOffset = IntOffset((GLASS.x * s).roundToInt(), ((GLASS.y - top) * s).roundToInt()),
                     dstSize = IntSize((GLASS.w * s).roundToInt(), (GLASS.h * s).roundToInt()),
                     filterQuality = FilterQuality.High,
                 )
-                // 4) 유리 반사광 — 기울기를 따라 대각선 광택이 스르륵 흐른다
-                if (tiltP != 0f || tiltR != 0f) {
-                    val strength = (kotlin.math.abs(tiltP) + kotlin.math.abs(tiltR)).coerceAtMost(1f)
-                    val alpha = Tilt3DLook.SHEEN * strength
-                    val cx = (SLOT_L + SLOT_R) / 2f * s + tiltR * (SLOT_R - SLOT_L) / 2f * s
-                    val cy = ((SLOT_T + SLOT_B) / 2f - top) * s - tiltP * (SLOT_B - SLOT_T) / 2f * s
-                    val hw = 120f * s
-                    clipPath(slot) {
-                        drawRect(
-                            Brush.linearGradient(
-                                0f to Color.Transparent,
-                                0.5f to Color.White.copy(alpha = alpha),
-                                1f to Color.Transparent,
-                                start = Offset(cx - hw, cy + hw * 0.6f),
-                                end = Offset(cx + hw, cy - hw * 0.6f),
-                            ),
-                        )
-                    }
-                }
             }
             // B면 — 왼쪽 배지를 B 로
             if (state.sideB) {
@@ -617,23 +451,6 @@ private fun PhotoBand(
             }
             if (LED.y in band.top..band.bottom && (!state.playing || state.remain)) {
                 // 멈춰 있거나 숫자판이 남은 시간을 보이는 중이면 카운터 옆 불을 끈다
-                drawCircle(Color(0xFF1A1714).copy(alpha = 0.78f), radius = 11f * s, center = Offset(LED.x * s, (LED.y - band.top) * s))
-            }
-        }
-
-        // 글자·버튼 층 — 3D 에서는 GL 데크와 같은 원근 변환을 받아야 어긋나지 않는다
-        Box(Modifier.fillMaxSize().then(if (gl3d) Modifier.deckTilt(tilt) else Modifier)) {
-        if (gl3d) Canvas(Modifier.fillMaxSize()) {
-            val s = size.width / PHOTO_W
-            if (state.sideB && SIDE_BADGE.y >= band.top && SIDE_BADGE.y + SIDE_BADGE.h <= band.bottom) {
-                drawImage(
-                    images.sideBadge,
-                    dstOffset = IntOffset((SIDE_BADGE.x * s).roundToInt(), ((SIDE_BADGE.y - band.top) * s).roundToInt()),
-                    dstSize = IntSize((SIDE_BADGE.w * s).roundToInt(), (SIDE_BADGE.h * s).roundToInt()),
-                    filterQuality = FilterQuality.High,
-                )
-            }
-            if (LED.y in band.top..band.bottom && (!state.playing || state.remain)) {
                 drawCircle(Color(0xFF1A1714).copy(alpha = 0.78f), radius = 11f * s, center = Offset(LED.x * s, (LED.y - band.top) * s))
             }
         }
@@ -738,6 +555,7 @@ private fun PhotoBand(
         TopKey(Modifier.at(KEY_BG), inBand(KEY_BG), 0, "BACKGROUND", state.bgPlay, pxPerUnit, { units(it) }) { actions.onBackground() }
         TopKey(Modifier.at(KEY_FS), inBand(KEY_FS), 1, "FULL SCREEN", state.fullScreen, pxPerUnit, { units(it) }) { actions.onFullScreen() }
         TopKey(Modifier.at(KEY_SH), inBand(KEY_SH), 2, "SHUFFLE", state.shuffle, pxPerUnit, { units(it) }) { actions.onShuffle() }
+        TopKey(Modifier.at(KEY_PL), inBand(KEY_PL), 3, "PORTRAIT LOCK", state.portraitLock, pxPerUnit, { units(it) }) { actions.onPortraitLock() }
 
         // 카운터 숫자 창을 길게 누르면 카운터 0 (예전 RESET)
         if (inBand(COUNTER_WINDOW)) {
@@ -751,11 +569,6 @@ private fun PhotoBand(
         // MADE IN HSH · COUNTER 글자를 길게 누르면 끊김 기록
         listOf(MADE_IN, COUNTER_LABEL).filter { inBand(it) }.forEach { spot ->
             Box(Modifier.at(spot).pointerInput(Unit) { detectTapGestures(onLongPress = { actions.onShowLog() }) })
-        }
-
-        // 3D 배지
-        if (tilt != null && inBand(TILT_BADGE)) {
-            TiltBadge(Modifier.at(TILT_BADGE), tilt, pxPerUnit)
         }
 
         // 버튼 5개
@@ -834,6 +647,191 @@ private fun PhotoBand(
 }
 
 /**
+ * 3D 데크 — 글자·버튼·불빛까지 **한 장으로 구운 앞면**을 GL 이 본체와 함께 그린다.
+ * 여기서 하는 일은 셋뿐이다:
+ *  · 자이로·릴 값을 매 프레임 GL 로 넘긴다 (값이 바뀔 때만 다시 그린다)
+ *  · 화면 상태가 바뀔 때만 앞면 한 장을 다시 굽는다 (곡·재생·글자·버튼·카운터 초)
+ *  · 데크가 기울어 있어도 손가락이 닿은 자리를 3D 역투영으로 되돌려 정확히 맞춘다
+ */
+@Composable
+private fun Deck3D(
+    state: UiState,
+    tilt: Tilt3D,
+    spin: Spin,
+    actions: TapeActions,
+    query: String,
+    modifier: Modifier,
+) {
+    val ctx = LocalContext.current
+    val view = remember { Deck3DView(ctx) }
+    val face = remember { DeckFace(ctx) }
+    var pressed by remember { mutableStateOf<Target?>(null) }
+    var typing by remember { mutableStateOf(false) }
+    var cursorOn by remember { mutableStateOf(true) }
+    val focus = remember { FocusRequester() }
+    val keyboard = LocalSoftwareKeyboardController.current
+    val focusManager = LocalFocusManager.current
+    // 프레임 루프·터치 처리처럼 오래 사는 곳에서 지금 값을 읽는다 (처음 값이 굳지 않게)
+    val now by androidx.compose.runtime.rememberUpdatedState(state)
+    val act by androidx.compose.runtime.rememberUpdatedState(actions)
+
+    fun submit() {
+        act.onSearch()
+        keyboard?.hide()
+        focusManager.clearFocus()
+    }
+
+    val title = when {
+        state.tape != null -> state.tape.title
+        state.searching -> "찾는 중…"
+        else -> "MY TAPE"
+    }
+    // 이 상태가 바뀔 때만 한 장을 다시 굽는다 — 매 프레임 비트맵을 그리지 않는다
+    val spec = FaceSpec(
+        title = title,
+        counter = Tapes.counter(state.shownMs).replace(":", ""),
+        query = query,
+        playing = state.playing,
+        searching = state.searching,
+        listening = state.listening,
+        sideB = state.sideB,
+        remain = state.remain,
+        repeatOne = state.repeatOne,
+        bgPlay = state.bgPlay,
+        fullScreen = state.fullScreen,
+        shuffle = state.shuffle,
+        portraitLock = state.portraitLock,
+        tiltOn = tilt.enabled,
+        tiltReady = tilt.ready,
+        cursor = typing && cursorOn,
+        pressed = pressed,
+        litPlay = state.playing,
+        litPause = state.tape != null && !state.playing && state.positionMs > 0,
+    )
+
+    AndroidView(factory = { view }, modifier = modifier)
+
+    // 화면이 뒤로 가면 GL 스레드도 쉰다 (배터리)
+    val lifecycle = androidx.compose.ui.platform.LocalLifecycleOwner.current.lifecycle
+    DisposableEffect(view, lifecycle) {
+        val obs = androidx.lifecycle.LifecycleEventObserver { _, e ->
+            when (e) {
+                androidx.lifecycle.Lifecycle.Event.ON_RESUME -> view.onResume()
+                androidx.lifecycle.Lifecycle.Event.ON_PAUSE -> view.onPause()
+                else -> Unit
+            }
+        }
+        lifecycle.addObserver(obs)
+        onDispose { lifecycle.removeObserver(obs) }
+    }
+
+    // 1) 자이로·릴 — 매 프레임 넘기되, 실제로 움직였을 때만 GL 이 다시 그린다
+    LaunchedEffect(view) {
+        while (true) {
+            withFrameNanos {
+                val (rl, rr) = packRadii(now.tapeMs, now.sideB)
+                view.update(tilt.pitchOrZero(), tilt.rollOrZero(), spin.left, spin.right, rl, rr)
+            }
+        }
+    }
+
+    // 2) 앞면 굽기 — 상태가 바뀔 때만 (카운터는 초가 바뀔 때 한 번)
+    LaunchedEffect(spec) {
+        face.draw(spec)
+        view.postFace(face)
+    }
+
+    // 3) 검색창 커서 깜박임 — 자판이 열려 있을 때만
+    LaunchedEffect(typing) {
+        cursorOn = true
+        while (typing) {
+            kotlinx.coroutines.delay(520)
+            cursorOn = !cursorOn
+        }
+    }
+
+    Box(Modifier.fillMaxSize()) {
+        // 데크 위 터치 — 화면 점을 3D 역투영해 사진 좌표로 되돌린 뒤 자리를 찾는다
+        Box(
+            Modifier
+                .fillMaxSize()
+                .pointerInput(tilt, query) {
+                    fun hit(pos: Offset): Target? {
+                        val p = DeckCam.unproject(
+                            pos.x, pos.y, tilt.pitchOrZero(), tilt.rollOrZero(),
+                            size.width.toFloat(), size.height.toFloat(),
+                        ) ?: return null
+                        return targetAt(p[0], p[1], query.isNotEmpty())
+                    }
+                    detectTapGestures(
+                        onPress = { pos ->
+                            pressed = hit(pos)
+                            tryAwaitRelease()
+                            pressed = null
+                        },
+                        onTap = { pos ->
+                            when (hit(pos)) {
+                                Target.PREV -> act.onPrev()
+                                Target.PLAY -> if (!now.playing) act.onToggle()
+                                Target.PAUSE -> if (now.playing) act.onToggle()
+                                Target.STOP -> act.onStop()
+                                Target.NEXT -> act.onNext()
+                                Target.TOP_BG -> act.onBackground()
+                                Target.TOP_FS -> act.onFullScreen()
+                                Target.TOP_SH -> act.onShuffle()
+                                Target.TOP_PL -> act.onPortraitLock()
+                                Target.SEARCH -> {
+                                    runCatching { focus.requestFocus() }
+                                    keyboard?.show()
+                                }
+                                Target.SEARCH_ICON -> {
+                                    if (query.isBlank()) {
+                                        runCatching { focus.requestFocus() }
+                                        keyboard?.show()
+                                    } else {
+                                        submit()
+                                    }
+                                }
+                                Target.CLEAR -> act.onQuery("")
+                                Target.MIC -> act.onMic()
+                                Target.REPEAT -> act.onRepeat()
+                                Target.COUNTER -> act.onCounter()
+                                Target.BADGE -> if (tilt.enabled) tilt.zero() else tilt.enable(true)
+                                Target.LOG, null -> Unit
+                            }
+                        },
+                        onLongPress = { pos ->
+                            when (hit(pos)) {
+                                Target.PREV -> act.onRew()
+                                Target.NEXT -> act.onFf()
+                                Target.COUNTER -> act.onReset()
+                                Target.LOG -> act.onShowLog()
+                                Target.BADGE -> tilt.toggle()
+                                else -> Unit
+                            }
+                        },
+                    )
+                },
+        )
+        // 자판 입력만 받는 투명한 한 칸 — 글자·커서는 앞면 텍스처에 그려진다
+        BasicTextField(
+            value = query,
+            onValueChange = { act.onQuery(it) },
+            singleLine = true,
+            textStyle = TextStyle(color = Color.Transparent, fontSize = 1.sp),
+            cursorBrush = SolidColor(Color.Transparent),
+            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+            keyboardActions = KeyboardActions(onSearch = { submit() }),
+            modifier = Modifier
+                .size(1.dp)
+                .alpha(0f)
+                .focusRequester(focus)
+                .onFocusChanged { typing = it.isFocused },
+        )
+    }
+}
+
+/**
  * 맨 위 작은 건반 — [LED] [기호] [글자]. 세 건반 모두 LED·기호는 같은 자리,
  * 글자는 같은 폭에 고르게 펼친다(짧은 SHUFFLE 는 글자 사이가 넓어진다). 켜지면 셋 다 주황.
  */
@@ -867,8 +865,8 @@ private fun TopKey(
         Canvas(Modifier.fillMaxSize()) {
             val s = pxPerUnit
             val cy = size.height / 2f
-            // LED — 왼쪽 같은 자리
-            val led = Offset(26f * s, cy)
+            // LED — 네 건반 모두 같은 자리
+            val led = Offset(22f * s, cy)
             if (lit) {
                 drawCircle(
                     Brush.radialGradient(listOf(Palette.amber.copy(alpha = 0.55f), Color.Transparent), center = led, radius = 20f * s),
@@ -883,57 +881,20 @@ private fun TopKey(
             if (lit) {
                 drawRoundRect(Color(0xFFFFE1AA), topLeft = Offset(led.x - 3f * s, led.y - 4f * s), size = Size(5f * s, 3f * s), cornerRadius = CornerRadius(1f * s))
             }
-            // 기호 — 같은 자리
-            val col = if (lit) Palette.amber else Color(0xFFCDC8BE)
-            val cx = 64f * s
-            val w = 3f * s
-            when (kind) {
-                0 -> {
-                    val p = Path().apply {
-                        moveTo(cx - 11f * s, cy - 10f * s); lineTo(cx + 11f * s, cy - 10f * s); lineTo(cx, cy + 3.5f * s); close()
-                    }
-                    drawPath(p, col)
-                    drawRect(col, topLeft = Offset(cx - 12f * s, cy + 7f * s), size = Size(24f * s, 3.5f * s))
-                }
-                1 -> {
-                    val a = 12f * s
-                    val b = 9.5f * s
-                    val l = 7f * s
-                    for (sx in listOf(-1f, 1f)) for (sy in listOf(-1f, 1f)) {
-                        val x = cx + sx * a
-                        val y = cy + sy * b
-                        drawLine(col, Offset(x, y), Offset(x - sx * l, y), w)
-                        drawLine(col, Offset(x, y), Offset(x, y - sy * l), w)
-                    }
-                }
-                else -> {
-                    // 섞기(⤨) — 엇갈린 두 줄과 화살촉
-                    fun seg(x1: Float, y1: Float, x2: Float, y2: Float) =
-                        drawLine(col, Offset(cx + x1 * s, cy + y1 * s), Offset(cx + x2 * s, cy + y2 * s), w)
-                    seg(-13f, -8f, -4f, -8f); seg(-4f, -8f, 6f, 8f); seg(6f, 8f, 10f, 8f)
-                    seg(-13f, 8f, -4f, 8f); seg(-4f, 8f, 6f, -8f); seg(6f, -8f, 10f, -8f)
-                    fun head(y: Float) = drawPath(
-                        Path().apply {
-                            moveTo(cx + 9f * s, cy + (y - 5f) * s); lineTo(cx + 15f * s, cy + y * s); lineTo(cx + 9f * s, cy + (y + 5f) * s); close()
-                        },
-                        col,
-                    )
-                    head(-8f); head(8f)
-                }
-            }
-            // 글자 — 92 ~ (폭-20) 칸에 고르게 펼친다
-            paint.textSize = 16f * s
+            // 글자 — 네 건반 모두 같은 크기·같은 자간, LED 오른쪽 칸(38 ~ 폭-18)의 가운데
+            paint.textSize = TOP_KEY_TEXT * s
             paint.color = (if (lit) Color(0xFFE1AA5F) else Color(0xFFBEB8AE)).toArgb()
-            val left = 92f * s
-            val right = size.width - 20f * s
+            val track = TOP_KEY_TEXT * 0.2f * s
             val widths = label.map { paint.measureText(it.toString()) }
-            val gap = if (label.length > 1) ((right - left) - widths.sum()) / (label.length - 1) else 0f
+            val total = widths.sum() + track * (label.length - 1)
+            val left = 38f * s
+            val right = size.width - 18f * s
             val fm = paint.fontMetrics
             val baseline = cy - (fm.ascent + fm.descent) / 2f
-            var x = left
+            var x = left + ((right - left) - total) / 2f
             label.forEachIndexed { i, ch ->
                 drawContext.canvas.nativeCanvas.drawText(ch.toString(), x, baseline, paint)
-                x += widths[i] + gap
+                x += widths[i] + track
             }
         }
     }

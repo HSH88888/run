@@ -32,6 +32,8 @@ object Brain {
         val remain: Boolean = false,
         /** 숫자판에 보일 시간 (지난 시간 또는 남은 시간) */
         val shownMs: Long = 0,
+        /** PORTRAIT LOCK — 지금 화면이 세로 고정인지 */
+        val portraitLock: Boolean = false,
     )
 
     @Volatile
@@ -63,7 +65,14 @@ object Brain {
     }
 
     /** Rust 가 고른 화면 배치 */
-    data class Plan(val mode: String, val side: Boolean, val photoW: Float, val bands: List<Pair<Float, Float>>)
+    data class Plan(
+        val mode: String,
+        val side: Boolean,
+        val photoW: Float,
+        val bands: List<Pair<Float, Float>>,
+        /** 화면 돌리기 허락 (길쭉한 폰 화면이면 false — 세로 고정) */
+        val rotate: Boolean = true,
+    )
 
     private val FULL = listOf(0f to 1672f)
     private val STACK = listOf(24f to 268f, 290f to 1142f, 1168f to 1482f)
@@ -71,6 +80,8 @@ object Brain {
     /** 화면 폭·높이(dp)에 맞는 배치 — Rust 판단 엔진. .so 가 없으면(컴퓨터 시험) 같은 규칙의 단순판 */
     fun layout(widthDp: Float, heightDp: Float): Plan {
         val reply = send("layout", widthDp.toInt().toString(), heightDp.toInt().toString())
+        val rotate = reply.firstOrNull { it.first == "ROTATE" }?.second?.let { it == "1" }
+            ?: (maxOf(widthDp, heightDp) / minOf(widthDp, heightDp).coerceAtLeast(1f) <= 1.6f)
         val v = reply.firstOrNull { it.first == "LAYOUT" }?.second
         if (v != null) {
             val p = v.split('\t')
@@ -81,14 +92,14 @@ object Brain {
                 if (a != null && b != null && b > a) a to b else null
             }.orEmpty()
             if (bands.isNotEmpty()) {
-                return Plan(p[0], p.getOrNull(1) == "1", p.getOrNull(2)?.toFloatOrNull() ?: widthDp, bands)
+                return Plan(p[0], p.getOrNull(1) == "1", p.getOrNull(2)?.toFloatOrNull() ?: widthDp, bands, rotate)
             }
         }
         val wide = widthDp >= 560f
         return when {
-            wide && widthDp > heightDp -> Plan("side", true, heightDp * 941f / 1672f, FULL)
-            wide -> Plan("stack", false, widthDp, STACK)
-            else -> Plan("full", false, widthDp, FULL)
+            wide && widthDp > heightDp -> Plan("side", true, heightDp * 941f / 1672f, FULL, rotate)
+            wide -> Plan("stack", false, widthDp, STACK, rotate)
+            else -> Plan("full", false, widthDp, FULL, rotate)
         }
     }
 
@@ -106,6 +117,7 @@ object Brain {
             sideB = p.getOrNull(12) == "B",
             remain = b(13),
             shownMs = p.getOrNull(14)?.toLongOrNull() ?: l(0),
+            portraitLock = b(15),
         )
     }
 }

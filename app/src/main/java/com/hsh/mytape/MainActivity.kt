@@ -125,6 +125,13 @@ class MainActivity : ComponentActivity(), TapeController.Host {
         moveTaskToBack(true)
     }
 
+    /** 화면 돌리기 — 허락이면 폰을 기울이는 대로(폰의 자동 회전 잠금도 무시), 아니면 세로 고정 */
+    override fun applyRotation(allow: Boolean) {
+        val want = if (allow) android.content.pm.ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR
+        else android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+        if (requestedOrientation != want) requestedOrientation = want
+    }
+
     /** 상태바·내비게이션 바 숨기기/보이기 (가장자리를 밀면 잠깐 보인다) */
     override fun applyFullScreen(on: Boolean) {
         val c = WindowCompat.getInsetsController(window, window.decorView)

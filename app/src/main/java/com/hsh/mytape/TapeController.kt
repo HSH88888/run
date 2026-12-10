@@ -24,6 +24,8 @@ class TapeController private constructor(private val app: Context) {
         fun askNotificationPermission()
         fun goBackground()
         fun applyFullScreen(on: Boolean)
+        /** 화면 돌리기 — true 면 폰을 기울이는 대로 (폰의 자동 회전이 꺼져 있어도), false 면 세로 고정 */
+        fun applyRotation(allow: Boolean)
     }
 
     companion object {
@@ -62,6 +64,9 @@ class TapeController private constructor(private val app: Context) {
     /** ★ 빼기 애니메이션 예약 (곡마다) — 다시 누르면 취소 */
     private val fadeJobs = HashMap<String, List<Runnable>>()
 
+    /** 화면 크기를 한 번이라도 재서 Rust 가 화면 종류를 알게 됐는지 (그 전엔 회전을 건드리지 않는다) */
+    private var layoutSeen = false
+
     /** 테이프 감긴 양 — 껐다 켜도 이어지게 가끔 저장 */
     private var savedTape = 0L
     private var savedSide = "A"
@@ -69,7 +74,9 @@ class TapeController private constructor(private val app: Context) {
     init {
         val saved = store.load()
         saved.forEach { known[it.id] = it }
-        val last = saved.firstOrNull { it.id == store.lastTapeId() } ?: saved.firstOrNull()
+        val last = saved.firstOrNull { it.id == store.lastTapeId() }
+            ?: store.lastTape()?.also { known[it.id] = it }
+            ?: saved.firstOrNull()
         val offsetMin = TimeZone.getDefault().getOffset(System.currentTimeMillis()) / 60000
         val bg = prefs.getBoolean("bg", true)
         PlaybackService.keepOnExit = bg
@@ -81,6 +88,7 @@ class TapeController private constructor(private val app: Context) {
             "init", offsetMin.toString(), if (prefs.getBoolean("full", false)) "1" else "0",
             if (bg) "1" else "0", if (rep) "1" else "0", if (shuf) "1" else "0",
             savedTape.toString(), savedSide, if (prefs.getBoolean("remain", false)) "1" else "0",
+            if (prefs.getBoolean("lock_long", true)) "1" else "0", if (prefs.getBoolean("lock_square", false)) "1" else "0",
         ))
         last?.let { Brain.send("select", it.id) }
         state = UiState(
@@ -279,6 +287,11 @@ class TapeController private constructor(private val app: Context) {
         onReset = { run(Brain.send("reset")) },
         onRepeat = { run(Brain.send("repeat")) },
         onCounter = { run(Brain.send("remain")) },
+        onPortraitLock = { run(Brain.send("plock")) },
+        onRefresh = {
+            layoutSeen = true
+            run(emptyList())
+        },
         onShuffle = { run(Brain.send("shuffle")) },
         onToggleList = { state = state.copy(listOpen = !state.listOpen) },
         onClearMessage = { state = state.copy(message = null) },
@@ -312,6 +325,11 @@ class TapeController private constructor(private val app: Context) {
                 "BACKGROUND" -> host?.goBackground()
                 "REPEAT" -> prefs.edit().putBoolean("repeat", value == "1").apply()
                 "REMAIN" -> prefs.edit().putBoolean("remain", value == "1").apply()
+                "PLOCK" -> prefs.edit()
+                    .putBoolean("lock_long", value.substringBefore('\t') == "1")
+                    .putBoolean("lock_square", value.substringAfter('\t') == "1")
+                    .apply()
+                "ROTATE" -> Unit // 아래에서 상태(portraitLock)로 매번 다시 건다
                 "DUR" -> {
                     // 곡 길이를 알았다 — 내 테이프·검색 결과에 적어 둔다
                     val id = value.substringBefore('\t')
@@ -349,7 +367,11 @@ class TapeController private constructor(private val app: Context) {
             sideB = s.sideB,
             remain = s.remain,
             shownMs = s.shownMs,
+            portraitLock = s.portraitLock,
         )
+        // 화면 회전 — 값이 바뀔 때만이 아니라 매번 지금 화면 종류의 설정을 다시 건다
+        // (예전엔 바뀔 때만 걸어서, 바깥 화면에서 푼 게 안쪽 화면까지 따라갔다)
+        if (layoutSeen) host?.applyRotation(!s.portraitLock)
         val side = if (s.sideB) "B" else "A"
         if (side != savedSide || kotlin.math.abs(s.tapeMs - savedTape) >= 10_000) {
             savedTape = s.tapeMs
@@ -360,14 +382,12 @@ class TapeController private constructor(private val app: Context) {
 
     /**
      * Rust 가 고른 테이프를 장착하고 재생기에 싣는다.
-     * 내 테이프에 이미 있는 곡은 그 자리 그대로 (순서는 사용자가 꾹 눌러 바꾼다), 새 곡만 맨 앞에 꽂는다.
+     * 듣기만 해서는 내 테이프에 꽂지 않는다 — 내 테이프는 ☆ 를 눌러 소장한 곡만.
      */
     private fun load(id: String) {
         val tape = known[id] ?: state.rack.firstOrNull { it.id == id } ?: state.results.firstOrNull { it.id == id } ?: return
-        val rack = if (state.rack.any { it.id == id }) state.rack else Tapes.put(state.rack, tape.copy(side = newSide()))
-        store.save(rack)
-        store.rememberLast(tape.id)
-        state = state.copy(tape = tape, rack = rack, listOpen = false, message = null)
+        store.rememberLast(tape)
+        state = state.copy(tape = tape, listOpen = false, message = null)
         engine.play(tape)
         // 곡이 바뀌면 알림 제목도 바꾼다 (장착은 늘 '듣는 중')
         PlaybackService.send(app, tape.title, tape.channel, true)
