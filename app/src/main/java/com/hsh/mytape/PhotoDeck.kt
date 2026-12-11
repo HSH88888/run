@@ -239,9 +239,15 @@ fun PhotoTapeScreen(state: UiState, actions: TapeActions, query: String, live: B
                     Modifier.fillMaxWidth().weight(1f).padding(horizontal = if (gl3d) 0.dp else 10.dp, vertical = 0.dp),
                     contentAlignment = Alignment.Center,
                 ) {
-                    val w = min(min(maxWidth.value, plan.photoW + 1f), maxHeight.value * PHOTO_W / units).dp
-                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        bands.forEach { PhotoBand(it, w, images, state, actions, query, spin, tilt) }
+                    if (gl3d) {
+                        // 3D 는 이 영역을 통째로 채운다 — 사진 위·아래로 이어 붙인 금속 메쉬까지 같은
+                        // 행렬로 돌아, 화면 맨 위부터 `내 테이프` 바 바로 위까지 하나의 데크로 보인다.
+                        Deck3D(state, tilt!!, spin, actions, query, Modifier.fillMaxSize())
+                    } else {
+                        val w = min(min(maxWidth.value, plan.photoW + 1f), maxHeight.value * PHOTO_W / units).dp
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            bands.forEach { PhotoBand(it, w, images, state, actions, query, spin, tilt) }
+                        }
                     }
                 }
                 MessageLine(state, actions)

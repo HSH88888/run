@@ -484,18 +484,20 @@ class DeckFace(ctx: Context) {
             if (i == 2) {
                 drawModeKey(s, cy, label3, icon)
             } else {
-                // 글자 — LED 오른쪽 칸(38 ~ 폭-18)의 가운데, 같은 자간
+                // 글자 — LED 오른쪽 칸(38 ~ 폭-18)의 가운데. 버튼 폭을 넘치면 자간·크기를 줄여
+                // `PORTRAIT LOCK` 이 1픽셀도 잘리지 않게 맞춘다
                 val label = labels[i]
-                keyPaint.textSize = TOP_KEY_TEXT
                 keyPaint.color = if (lit) 0xFFE1AA5F.toInt() else 0xFFBEB8AE.toInt()
-                val track = TOP_KEY_TEXT * 0.2f
-                val widths = FloatArray(label.length) { keyPaint.measureText(label[it].toString()) }
-                val total = widths.sum() + track * (label.length - 1)
                 val left = s.x + 38f
                 val right = s.x + s.w - 18f
+                val avail = right - left
+                val (size, track) = fitTracked(label, avail, TOP_KEY_TEXT)
+                keyPaint.textSize = size
+                val widths = FloatArray(label.length) { keyPaint.measureText(label[it].toString()) }
+                val total = widths.sum() + track * (label.length - 1)
                 val fm = keyPaint.fontMetrics
                 val baseline = cy - (fm.ascent + fm.descent) / 2f
-                var x = left + ((right - left) - total) / 2f
+                var x = left + (avail - total) / 2f
                 label.forEachIndexed { k, ch ->
                     canvas.drawText(ch.toString(), x, baseline, keyPaint)
                     x += widths[k] + track
@@ -509,17 +511,18 @@ class DeckFace(ctx: Context) {
      * ([PhotoDeck.kt] 의 modeKey 그림을 사진 좌표로 그대로 옮겼다 — 3D 와 2D 가 같은 모양)
      */
     private fun drawModeKey(s: Spot, cy: Float, label: String, kind: Int) {
-        keyPaint.textSize = TOP_KEY_TEXT
         val col = 0xFFE1AA5F
         keyPaint.color = col.toInt()
-        val track0 = TOP_KEY_TEXT * 0.2f
-        val longest = "REPEAT ALL"
-        val span = longest.sumOf { keyPaint.measureText(it.toString()).toDouble() }.toFloat() +
-            track0 * (longest.length - 1)
         val iconW = 20f
         val iconGap = 9f
         val a0 = s.x + 38f
         val a1 = s.x + s.w - 18f
+        // 가장 긴 `REPEAT ALL` 이 들어가는 폭에 맞춰 글자 크기·자간을 정한다 (버튼 밖으로 나가지 않게)
+        val spanAvail = (a1 - a0) - (iconW + iconGap)
+        val (size, track0) = fitTracked("REPEAT ALL", spanAvail, TOP_KEY_TEXT)
+        keyPaint.textSize = size
+        val span = "REPEAT ALL".sumOf { keyPaint.measureText(it.toString()).toDouble() }.toFloat() +
+            track0 * ("REPEAT ALL".length - 1)
         val gx = a0 + ((a1 - a0) - (iconW + iconGap + span)) / 2f
         val sw = 2.2f
         fun ln(x1: Float, y1: Float, x2: Float, y2: Float) =
@@ -574,7 +577,8 @@ class DeckFace(ctx: Context) {
         }
         val t0 = gx + iconW + iconGap
         val ws = label.map { keyPaint.measureText(it.toString()) }
-        val g = if (label.length > 1) (span - ws.sum()) / (label.length - 1) else 0f
+        val used = ws.sum()
+        val g = if (label.length > 1) (span - used) / (label.length - 1) else 0f
         val fm = keyPaint.fontMetrics
         val baseline = cy - (fm.ascent + fm.descent) / 2f
         var x = t0
@@ -612,6 +616,41 @@ class DeckFace(ctx: Context) {
 
     /** 카운터 칸만 다시 굽는 범위 — 플립 애니메이션 (사진 바탕부터 그 칸만) */
     private val COUNTER_DIRTY = Rect(340f.toInt(), 1032f.toInt(), 602f.toInt(), 1104f.toInt())
+
+    /**
+     * 자간이 있는 라벨을 주어진 폭에 꼭 맞춘다.
+     *  · 넘치면 먼저 자간을 줄이고(글자 크기 유지), 그래도 넘치면 글자 크기까지 함께 줄인다
+     *  · 글자가 버튼 밖으로 1픽셀도 나가지 않는다 (PORTRAIT LOCK · REPEAT ALL)
+     * @return (글자 크기, 자간)
+     */
+    private fun fitTracked(label: String, avail: Float, size0: Float): Pair<Float, Float> {
+        keyPaint.textSize = size0
+        val widths = FloatArray(label.length) { keyPaint.measureText(label[it].toString()) }
+        return fitLabel(widths, size0, size0 * 0.2f, avail)
+    }
+
+    companion object {
+        /**
+         * 자간이 있는 라벨을 폭에 꼭 맞추는 계산 — 자간을 먼저 줄이고, 그래도 넘치면 글자 크기까지 줄인다.
+         * 글자 폭은 크기에 정비례하므로 한 번에 풀 수 있다. (글자가 버튼 밖으로 1픽셀도 나가지 않게)
+         * @return (글자 크기, 자간)
+         */
+        internal fun fitLabel(
+            widths: FloatArray, size0: Float, track0: Float, avail: Float,
+        ): Pair<Float, Float> {
+            val n = widths.size
+            if (n <= 1) return size0 to track0
+            val sumW = widths.sum()
+            val room = avail * 0.995f          // 1픽셀 여유 — 가장자리 안티에일리어싱까지 안쪽으로
+            if (sumW + track0 * (n - 1) <= room) return size0 to track0
+            val minTrack = size0 * 0.02f
+            if (sumW + minTrack * (n - 1) <= room) {
+                return size0 to ((room - sumW) / (n - 1)).coerceIn(minTrack, track0)
+            }
+            val k = room / (sumW + minTrack * (n - 1))
+            return size0 * k to minTrack * k
+        }
+    }
 
     /** 폭에 맞추기 — 넘치면 글자를 줄여 … 붙인다 (Compose 의 Ellipsis 와 같은 느낌) */
     private fun fit(p: Paint, text: String, maxW: Float): String {

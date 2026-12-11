@@ -134,13 +134,22 @@ internal object DeckCam {
     const val VIEW_DEG = 26f
     /** 데크가 도는 최대 각 — 손목 22° 에 11° (약 0.5배, 묵직하게) */
     const val MAX_DEG = 11f
-    /** 데크를 화면보다 살짝 크게 (기울여도 바깥에 빈 틈이 안 생기게) */
-    const val ZOOM = 1.045f
+    /** 데크가 화면을 채우는 최대 배율 — 1.0 이하라 0° 에서도 위 건반·좌우가 잘리지 않는다 */
+    const val ZOOM = 0.98f
     const val NEAR = 100f
     const val FAR = 20000f
-    // tan(반 화각) — 거리 3620 에서 화면 높이가 정확히 1672 가 되는 값 (26.0086°, 26° 와 같은 뜻)
-    // ZOOM 만큼 확대해 0° 에서도 가장자리가 화면 밖으로 조금 넘친다 — 기울여도 검은 틈이 안 보인다
-    private const val TAN_HALF = PHOTO_H / (2f * CAMERA_Z) / ZOOM
+
+    /**
+     * 이 화면 비율에서 데크가 넘치지 않는 배율.
+     * 3D 뷰가 화면 영역을 꽉 채우므로, 세로(0° 에서 화면 높이의 [ZOOM] 배)와
+     * 가로(그만큼*W/H)가 둘 다 화면 안에 들어오게 한다 — 세로 화면에서 좌우가 잘리지 않는다.
+     * (가로가 넓은 화면은 세로 기준 그대로, 세로로 긴 화면은 가로가 맞는 만큼 줄어든다)
+     */
+    fun fitZoom(aspect: Float): Float =
+        minOf(ZOOM, ZOOM * (PHOTO_H / PHOTO_W) * aspect.coerceAtLeast(0.01f))
+
+    /** tan(반 화각) — 거리 3620 에서 사진 높이가 화면의 [fitZoom] 배가 되는 값 */
+    private fun tanHalf(aspect: Float): Float = PHOTO_H / (2f * CAMERA_Z) / fitZoom(aspect)
 
     private fun rad(deg: Float) = (deg * Math.PI / 180.0).toFloat()
 
@@ -163,7 +172,7 @@ internal object DeckCam {
 
     /** 원근 투영 행렬 (GL 열우선) */
     fun proj(aspect: Float, out: FloatArray = FloatArray(16)): FloatArray {
-        val f = 1f / (TAN_HALF)
+        val f = 1f / tanHalf(aspect)
         java.util.Arrays.fill(out, 0f)
         out[0] = f / aspect
         out[5] = f
@@ -196,8 +205,9 @@ internal object DeckCam {
         val wz = -ca * sb * x + sa * y
         val d = CAMERA_Z - wz
         val aspect = w / h
-        val nx = wx / (d * TAN_HALF * aspect)
-        val ny = wy / (d * TAN_HALF)
+        val th = tanHalf(aspect)
+        val nx = wx / (d * th * aspect)
+        val ny = wy / (d * th)
         return floatArrayOf((nx * 0.5f + 0.5f) * w, (0.5f - ny * 0.5f) * h)
     }
 
@@ -210,11 +220,12 @@ internal object DeckCam {
         val b = rad(roll * MAX_DEG)
         val sa = sin(a); val ca = cos(a); val sb = sin(b); val cb = cos(b)
         val aspect = w / h
+        val th = tanHalf(aspect)
         val nx = (sx / w) * 2f - 1f
         val ny = 1f - (sy / h) * 2f
         // 화면 점을 지나는 광선 (월드 좌표, 카메라 (0,0,C) 에서 -z 쪽)
-        val dx = nx * TAN_HALF * aspect
-        val dy = ny * TAN_HALF
+        val dx = nx * th * aspect
+        val dy = ny * th
         val dz = -1f
         // 데크 앞면의 법선 n = R·(0,0,1)
         val nxx = sb

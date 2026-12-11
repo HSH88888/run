@@ -1,6 +1,7 @@
 package com.hsh.mytape
 
 import android.content.Context
+import android.graphics.Bitmap
 import android.opengl.GLES30
 import android.opengl.GLSurfaceView
 import android.opengl.GLUtils
@@ -15,8 +16,10 @@ import javax.microedition.khronos.opengles.GL10
  *
  * 좌표는 사진 픽셀 그대로다: 941×1672, 가운데가 원점, +z 가 화면 쪽.
  *  · 앞면은 **DeckFace 가 구운 한 장**(사진 + 글자 + 버튼 + 배지) — 빛을 받지 않는다
+ *  · 사진 위·아래로는 같은 금속을 이어 붙여, 화면 맨 위부터 `내 테이프` 바 바로 위까지
+ *    하나의 통 3D 메탈 데크로 채운다 (사진 끝 경계선이 보이지 않는다)
  *  · 본체 옆·위·아래는 `metal_even` 브러시드 메탈에 실시간 조명
- *  · 카세트는 앞면에서 40단위 들어간 홈 안에 앉고, 테이프 창은 다시 60단위 파인 우물
+ *  · 카세트는 앞면에서 10단위 들어간 홈 안에 5mm 두께로 통째로 앉고, 테이프 창은 다시 파인 우물
  *  · 테이프 팩·허브는 우물 안 실제 깊이에서 60fps 로 돈다, 유리창은 스페큘러 반사
  *
  * 회전은 [TiltMath] 가 만든 pitch/roll(-1..1)로 들어오고, 행렬은 [DeckCam] 한 곳에서 만든다 —
@@ -80,6 +83,10 @@ class Deck3DView(context: Context) : GLSurfaceView(context) {
         var glass: Int = 0,
         /** 화면을 꽉 채우는 바탕판 (모델 행렬을 타지 않는다) */
         var screenSpace: Boolean = false,
+        /** 0 없음 · 1 사진 위쪽 연장 · 2 사진 아래쪽 연장 (사진 첫 줄/끝 줄을 늘려 잇는다) */
+        var skirt: Int = 0,
+        /** 알약 창(테이프 창) 안쪽만 그린다 — 릴이 창 밖으로 새지 않게 */
+        var clip: Boolean = false,
     )
 
     private class DeckRenderer(private val app: Context) : GLSurfaceView.Renderer {
@@ -100,9 +107,12 @@ class Deck3DView(context: Context) : GLSurfaceView(context) {
             out vec2 vUv;
             out vec3 vNrm;
             out vec3 vWorld;
+            // 지금 조각이 앞면 사진(941×1672)의 어느 자리인지 — 창 클리핑이 이 좌표로 판단한다
+            out vec2 vPhoto;
             void main() {
                 vec3 pos = aPos;
                 if (uScaleK > 0.0) pos = uCenter + (pos - uCenter) * uScaleK;
+                vPhoto = vec2(pos.x + 470.5, 836.0 - pos.y);
                 if (uScreen == 1) {
                     // 화면을 꽉 채우는 바탕판 (데크 뒤) — 모델 행렬을 타지 않는다
                     vUv = aUv * vec2(1.0, 2.6);
@@ -147,9 +157,17 @@ class Deck3DView(context: Context) : GLSurfaceView(context) {
             // 창 자리 (사진 픽셀 x0,y0,x1,y1)
             uniform vec4 uWin;
 
+            // 사진 밖으로 이어 붙인 금속 (0 없음 · 1 위 · 2 아래)
+            uniform int uSkirt;
+            // 알약 창 안쪽만 그리기 — 1이면 창 밖은 discard
+            uniform int uClip;
+            uniform vec4 uClipCapsule;   // 창 자리 (사진 픽셀 x0,y0,x1,y1)
+            uniform float uClipR;        // 창 끝 반지름
+
             in vec2 vUv;
             in vec3 vNrm;
             in vec3 vWorld;
+            in vec2 vPhoto;
             out vec4 frag;
 
             void main() {
@@ -157,9 +175,15 @@ class Deck3DView(context: Context) : GLSurfaceView(context) {
                     vec3 c = uColor.rgb * texture(uTex, vUv).rgb;
                     vec2 q = vWorld.xy / vec2(941.0, 1672.0);
                     float d = length(q * vec2(0.70, 0.55));
-                    // 데크 가까이는 살짝 어둡게(그림자), 멀수록 밝게 — 이음매 없이 이어지는 금속 바탕
-                    c *= mix(0.62, 1.15, smoothstep(0.55, 1.55, d));
+                    // 데크 가까이는 살짝 어둡게(그림자), 멀수록 조금 밝게 — 이음매 없이 이어지는 차콜 바탕
+                    c *= mix(0.78, 1.45, smoothstep(0.45, 1.55, d));
                     frag = vec4(c, 1.0);
+                    return;
+                }
+                if (uSkirt > 0) {
+                    // 사진 위·아래로 이어 붙이는 금속 — 사진 가장자리 줄을 되풀이해 만든 한 장
+                    // (이음매 없이 같은 톤·같은 가로 결, 멀어질수록 어둡게 구워 두었다)
+                    frag = vec4(texture(uTex, vUv).rgb, 1.0);
                     return;
                 }
                 if (uGlass > 0) {
@@ -186,6 +210,15 @@ class Deck3DView(context: Context) : GLSurfaceView(context) {
                     float lum = 0.55 + 0.55 * band + 0.30 * top + 0.20 * fres;
                     frag = vec4(tint * lum, clamp(a, 0.0, 0.34));
                     return;
+                }
+                // 테이프 창 클리핑 — 릴(pack·hub)은 알약 창 안쪽에서만 그려진다
+                if (uClip == 1) {
+                    float r = uClipR;
+                    vec2 q = vec2(
+                        clamp(vPhoto.x, uClipCapsule.x + r, uClipCapsule.z - r),
+                        (uClipCapsule.y + uClipCapsule.w) * 0.5
+                    );
+                    if (distance(vPhoto, q) > r) discard;
                 }
                 vec4 base = uColor;
                 if (uUseTex == 1) base *= texture(uTex, vUv);
@@ -231,16 +264,25 @@ class Deck3DView(context: Context) : GLSurfaceView(context) {
         private var uBackdrop = 0
         private var uSheen = 0
         private var uWin = 0
+        private var uSkirt = 0
+        private var uClip = 0
+        private var uClipCapsule = 0
+        private var uClipR = 0
 
         private var vbo = 0
+        /** 연장 금속의 가로 결을 옮겨 올 원본 (metal_even) */
+        private var metalBmp: Bitmap? = null
         private val groups = ArrayList<Group>()
-        private val tex = IntArray(6)
+        private val tex = IntArray(8)
         private val TEX_FACE = 0
         private val TEX_METAL = 1
         private val TEX_PACK = 2
         private val TEX_HUB_L = 3
         private val TEX_HUB_R = 4
         private val TEX_GLASS = 5
+        /** 사진 위·아래로 이어 붙이는 금속 — 사진 가장자리 줄을 되풀이해 가로 결을 이어 간다 */
+        private val TEX_SKIRT_T = 6
+        private val TEX_SKIRT_B = 7
 
         private val proj = FloatArray(16)
         private val view = FloatArray(16)
@@ -334,7 +376,7 @@ class Deck3DView(context: Context) : GLSurfaceView(context) {
 
             for (g in groups) {
                 if (g.count == 0) continue
-                if (g.tex == TEX_FACE && tex[TEX_FACE] == 0) continue   // 아직 앞면이 안 왔다
+                if (g.tex >= 0 && tex[g.tex] == 0) continue   // 아직 그 텍스처가 안 왔다 (앞면·연장 금속)
                 GLES30.glUniform1i(uLit, if (g.lit) 1 else 0)
                 // UV 를 +θ 돌리면 그림은 −θ 로 도는 셈이다 — 2D 화면(rotate(+θ))과 같게 부호를 뒤집는다
                 var rot = 0f
@@ -346,6 +388,10 @@ class Deck3DView(context: Context) : GLSurfaceView(context) {
                 GLES30.glUniform1i(uBackdrop, if (g.screenSpace) 1 else 0)
                 GLES30.glUniform1f(uSheen, sheen)
                 GLES30.glUniform4fv(uWin, 1, WINDOW_RECT, 0)
+                GLES30.glUniform1i(uSkirt, g.skirt)
+                GLES30.glUniform1i(uClip, if (g.clip) 1 else 0)
+                GLES30.glUniform4fv(uClipCapsule, 1, WINDOW_RECT, 0)
+                GLES30.glUniform1f(uClipR, WIN_R)
                 val c = g.center
                 if (c != null) {
                     GLES30.glUniform3fv(uCenter, 1, c, 0)
@@ -403,12 +449,90 @@ class Deck3DView(context: Context) : GLSurfaceView(context) {
                             sub.recycle()
                         }
                     }
+                    // 사진 위·아래 연장 금속은 한 장을 굽을 때 함께 다시 굽는다 (앞면과 같은 톤·결)
+                    if (d.full || tex[TEX_SKIRT_T] == 0) uploadSkirt(f.bitmap)
                     d.clear()
                 } catch (t: Throwable) {
                     faceError++
                     DebugLog.add("3D 앞면 텍스처 올리기 실패: ${t.message}")
                 }
             }
+        }
+
+        /**
+         * 사진 위·아래로 이어 붙이는 금속 한 장을 굽는다.
+         * 가장자리 줄(0..GRAIN_ROWS-1)의 가로 결을 되풀이해 이음매가 없고, 멀어질수록 어둡게 가라앉는다.
+         */
+        private fun skirtBitmap(src: Bitmap, top: Boolean): Bitmap {
+            val w = src.width
+            val bmp = Bitmap.createBitmap(w, SKIRT_ROWS, Bitmap.Config.ARGB_8888)
+            val line = IntArray(w)
+            val out = IntArray(w)
+            // 가로 결은 metal_even 의 브러시드 메탈에서 가져온다 (세로 줄무늬가 생기지 않게)
+            val metal = metalBmp?.let { Bitmap.createScaledBitmap(it, w, SKIRT_ROWS, true) }
+            val grain = IntArray(w * SKIRT_ROWS)
+            var sum = 0.0
+            if (metal != null) {
+                metal.getPixels(grain, 0, w, 0, 0, w, SKIRT_ROWS)
+                for (c in grain) sum += (((c ushr 16) and 0xFF) + ((c ushr 8) and 0xFF) + (c and 0xFF)) / 3.0
+            }
+            val mean = if (metal != null) (sum / grain.size).coerceAtLeast(1.0) else 1.0
+            src.getPixels(line, 0, w, 0, if (top) 0 else src.height - 1, w, 1)
+            // 가로로 살짝 풀어 둔다 — 한 줄 색을 그대로 세우면 세로 줄무늬가 생긴다
+            val band = IntArray(w)
+            val rad = 6
+            for (i in 0 until w) {
+                var sr = 0L; var sg = 0L; var sb = 0L; var n = 0
+                for (j in (i - rad).coerceAtLeast(0)..(i + rad).coerceAtMost(w - 1)) {
+                    val c = line[j]
+                    sr += (c ushr 16) and 0xFF; sg += (c ushr 8) and 0xFF; sb += c and 0xFF; n++
+                }
+                band[i] = (255 shl 24) or ((sr / n).toInt() shl 16) or ((sg / n).toInt() shl 8) or (sb / n).toInt()
+            }
+            for (r in 0 until SKIRT_ROWS) {
+                val dist = (r + 0.5f) / SKIRT_ROWS * SKIRT_LEN
+                // 이음매에서는 사진 가장자리 줄 그대로(결 0), 떨어질수록 결이 스며들고 어두워진다
+                val gx = (dist / 36f).coerceIn(0f, 1f)
+                val grainK = gx * gx * (3f - 2f * gx)
+                val fx = (dist / 300f).coerceIn(0f, 1f)
+                val fade = 1f - 0.66f * (fx * fx * (3f - 2f * fx))
+                for (i in 0 until w) {
+                    val c = band[i]
+                    val a = (c ushr 24) and 0xFF
+                    val g = if (metal != null) {
+                        val gc = grain[r * w + i]
+                        (((gc ushr 16) and 0xFF) + ((gc ushr 8) and 0xFF) + (gc and 0xFF)) / 3.0 / mean
+                    } else 1.0
+                    val k = fade * (1.0 + (g - 1.0) * grainK)
+                    val red = (((c ushr 16) and 0xFF) * k).toInt().coerceIn(0, 255)
+                    val grn = (((c ushr 8) and 0xFF) * k).toInt().coerceIn(0, 255)
+                    val blu = ((c and 0xFF) * k).toInt().coerceIn(0, 255)
+                    out[i] = (a shl 24) or (red shl 16) or (grn shl 8) or blu
+                }
+                bmp.setPixels(out, 0, w, 0, r, w, 1)
+            }
+            metal?.recycle()
+            return bmp
+        }
+
+        private fun uploadSkirt(src: Bitmap) {
+            for (top in booleanArrayOf(true, false)) {
+                val id = if (top) TEX_SKIRT_T else TEX_SKIRT_B
+                val bmp = skirtBitmap(src, top)
+                if (tex[id] == 0) {
+                    val ids = IntArray(1)
+                    GLES30.glGenTextures(1, ids, 0)
+                    tex[id] = ids[0]
+                }
+                GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, tex[id])
+                GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
+                GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
+                GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
+                GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
+                GLUtils.texImage2D(GLES30.GL_TEXTURE_2D, 0, bmp, 0)
+                bmp.recycle()
+            }
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, 0)
         }
 
         /** 이번에 실패한 횟수 (시험에서 확인) */
@@ -446,6 +570,10 @@ class Deck3DView(context: Context) : GLSurfaceView(context) {
             uBackdrop = GLES30.glGetUniformLocation(p, "uBackdrop")
             uSheen = GLES30.glGetUniformLocation(p, "uSheen")
             uWin = GLES30.glGetUniformLocation(p, "uWin")
+            uSkirt = GLES30.glGetUniformLocation(p, "uSkirt")
+            uClip = GLES30.glGetUniformLocation(p, "uClip")
+            uClipCapsule = GLES30.glGetUniformLocation(p, "uClipCapsule")
+            uClipR = GLES30.glGetUniformLocation(p, "uClipR")
             return p
         }
 
@@ -464,6 +592,15 @@ class Deck3DView(context: Context) : GLSurfaceView(context) {
             )
             for (i in ids.indices) {
                 tex[ids[i]] = GL.load(app, res[i])
+            }
+            // 사진 위·아래 연장 금속의 가로 결로 쓸 브러시드 메탈 (한 번만 뜬다)
+            if (metalBmp == null) {
+                val o = android.graphics.BitmapFactory.Options().apply {
+                    inPreferredConfig = Bitmap.Config.ARGB_8888
+                }
+                metalBmp = runCatching {
+                    android.graphics.BitmapFactory.decodeResource(app.resources, R.drawable.metal_even, o)
+                }.getOrNull()
             }
         }
 
@@ -544,9 +681,9 @@ class Deck3DView(context: Context) : GLSurfaceView(context) {
             val front = { Group(0, 0, TEX_FACE, false, floatArrayOf(1f, 1f, 1f, 1f), false) }
             val metalCol = floatArrayOf(1f, 1f, 1f, 1f)
 
-            // ---- 바탕판 — 화면을 꽉 채우는 어두운 브러시드 메탈 (데크가 기울어도 검은 틈이 안 보인다) ----
+            // ---- 바탕판 — 화면을 꽉 채우는 어두운 차콜 (데크가 기울어도 밝은 테두리 띠가 안 보인다) ----
             // 화면 좌표(-1..1) 그대로 그리므로 데크가 돌아도 가만히 있고, 데크 뒤에는 은은한 그림자가 진다.
-            add(Group(0, 0, TEX_METAL, false, floatArrayOf(0.34f, 0.335f, 0.33f, 1f), false, screenSpace = true)) {
+            add(Group(0, 0, TEX_METAL, false, floatArrayOf(0.055f, 0.055f, 0.055f, 1f), false, screenSpace = true)) {
                 quad(
                     floatArrayOf(-1f, -1f, 0f), floatArrayOf(1f, -1f, 0f),
                     floatArrayOf(1f, 1f, 0f), floatArrayOf(-1f, 1f, 0f),
@@ -555,20 +692,40 @@ class Deck3DView(context: Context) : GLSurfaceView(context) {
                 )
             }
 
-            // ---- 앞면 (카세트 홈 BAY 를 뺀 네 조각) ----
-            photoQuad(front(), 0f, W, 0f, BAY_Y0, 0f)
-            photoQuad(front(), 0f, W, BAY_Y1, H, 0f)
-            photoQuad(front(), 0f, BAY_X0, BAY_Y0, BAY_Y1, 0f)
-            photoQuad(front(), BAY_X1, W, BAY_Y0, BAY_Y1, 0f)
+            // ---- 앞면 (카세트가 들어갈 홈을 뺀 네 조각) ----
+            photoQuad(front(), 0f, W, 0f, CASS_Y0, 0f)
+            photoQuad(front(), 0f, W, CASS_Y1, H, 0f)
+            photoQuad(front(), 0f, CASS_X0, CASS_Y0, CASS_Y1, 0f)
+            photoQuad(front(), CASS_X1, W, CASS_Y0, CASS_Y1, 0f)
 
-            // ---- 본체 옆·위·아래 (금속, 두께 DEPTH) ----
+            // ---- 사진 위·아래로 이어 붙인 금속 ----
+            // 사진 가장자리 줄을 되풀이해 만든 한 장(SKIRT)을 붙여, 화면 맨 위부터 `내 테이프` 바
+            // 바로 위까지 하나의 통 3D 메탈 데크로 보인다. 본체와 같은 행렬을 타므로 기울여도 경계선이 없다.
+            fun skirtQuad(g: Group, ySeam: Float, yFar: Float) {
+                add(g) {
+                    val p0 = floatArrayOf(x(0f), y(ySeam), 0f)
+                    val p1 = floatArrayOf(x(W), y(ySeam), 0f)
+                    val p2 = floatArrayOf(x(W), y(yFar), 0f)
+                    val p3 = floatArrayOf(x(0f), y(yFar), 0f)
+                    quad(
+                        p0, p1, p2, p3,
+                        floatArrayOf(0f, 0f), floatArrayOf(1f, 0f),
+                        floatArrayOf(1f, 1f), floatArrayOf(0f, 1f),
+                        floatArrayOf(0f, 0f, 1f),
+                    )
+                }
+            }
+            skirtQuad(Group(0, 0, TEX_SKIRT_T, false, floatArrayOf(1f, 1f, 1f, 1f), false, skirt = 1), 0f, DECK_Y0)
+            skirtQuad(Group(0, 0, TEX_SKIRT_B, false, floatArrayOf(1f, 1f, 1f, 1f), false, skirt = 2), H, DECK_Y1)
+
+            // ---- 본체 옆·위·아래 (금속, 두께 DEPTH) — 사진 밖으로 연장된 높이 그대로 ----
             val zf = 0f
             val zb = -DEPTH
             // 위
             add(Group(0, 0, TEX_METAL, true, metalCol, false)) {
                 quad(
-                    floatArrayOf(x(0f), y(0f), zf), floatArrayOf(x(W), y(0f), zf),
-                    floatArrayOf(x(W), y(0f), zb), floatArrayOf(x(0f), y(0f), zb),
+                    floatArrayOf(x(0f), y(DECK_Y0), zf), floatArrayOf(x(W), y(DECK_Y0), zf),
+                    floatArrayOf(x(W), y(DECK_Y0), zb), floatArrayOf(x(0f), y(DECK_Y0), zb),
                     floatArrayOf(0f, 0f), floatArrayOf(1f, 0f), floatArrayOf(1f, 0.2f), floatArrayOf(0f, 0.2f),
                     floatArrayOf(0f, 1f, 0f),
                 )
@@ -576,8 +733,8 @@ class Deck3DView(context: Context) : GLSurfaceView(context) {
             // 아래
             add(Group(0, 0, TEX_METAL, true, metalCol, false)) {
                 quad(
-                    floatArrayOf(x(0f), y(H), zb), floatArrayOf(x(W), y(H), zb),
-                    floatArrayOf(x(W), y(H), zf), floatArrayOf(x(0f), y(H), zf),
+                    floatArrayOf(x(0f), y(DECK_Y1), zb), floatArrayOf(x(W), y(DECK_Y1), zb),
+                    floatArrayOf(x(W), y(DECK_Y1), zf), floatArrayOf(x(0f), y(DECK_Y1), zf),
                     floatArrayOf(0f, 0.2f), floatArrayOf(1f, 0.2f), floatArrayOf(1f, 0f), floatArrayOf(0f, 0f),
                     floatArrayOf(0f, -1f, 0f),
                 )
@@ -585,8 +742,8 @@ class Deck3DView(context: Context) : GLSurfaceView(context) {
             // 왼
             add(Group(0, 0, TEX_METAL, true, metalCol, false)) {
                 quad(
-                    floatArrayOf(x(0f), y(0f), zb), floatArrayOf(x(0f), y(H), zb),
-                    floatArrayOf(x(0f), y(H), zf), floatArrayOf(x(0f), y(0f), zf),
+                    floatArrayOf(x(0f), y(DECK_Y0), zb), floatArrayOf(x(0f), y(DECK_Y1), zb),
+                    floatArrayOf(x(0f), y(DECK_Y1), zf), floatArrayOf(x(0f), y(DECK_Y0), zf),
                     floatArrayOf(0f, 0.2f), floatArrayOf(1f, 0.2f), floatArrayOf(1f, 0f), floatArrayOf(0f, 0f),
                     floatArrayOf(-1f, 0f, 0f),
                 )
@@ -594,8 +751,8 @@ class Deck3DView(context: Context) : GLSurfaceView(context) {
             // 오른
             add(Group(0, 0, TEX_METAL, true, metalCol, false)) {
                 quad(
-                    floatArrayOf(x(W), y(0f), zf), floatArrayOf(x(W), y(H), zf),
-                    floatArrayOf(x(W), y(H), zb), floatArrayOf(x(W), y(0f), zb),
+                    floatArrayOf(x(W), y(DECK_Y0), zf), floatArrayOf(x(W), y(DECK_Y1), zf),
+                    floatArrayOf(x(W), y(DECK_Y1), zb), floatArrayOf(x(W), y(DECK_Y0), zb),
                     floatArrayOf(0f, 0f), floatArrayOf(1f, 0f), floatArrayOf(1f, 0.2f), floatArrayOf(0f, 0.2f),
                     floatArrayOf(1f, 0f, 0f),
                 )
@@ -603,52 +760,51 @@ class Deck3DView(context: Context) : GLSurfaceView(context) {
             // 뒤
             add(Group(0, 0, -1, true, floatArrayOf(0.03f, 0.03f, 0.03f, 1f), false)) {
                 quad(
-                    floatArrayOf(x(W), y(0f), zb), floatArrayOf(x(0f), y(0f), zb),
-                    floatArrayOf(x(0f), y(H), zb), floatArrayOf(x(W), y(H), zb),
+                    floatArrayOf(x(W), y(DECK_Y0), zb), floatArrayOf(x(0f), y(DECK_Y0), zb),
+                    floatArrayOf(x(0f), y(DECK_Y1), zb), floatArrayOf(x(W), y(DECK_Y1), zb),
                     floatArrayOf(0f, 0f), floatArrayOf(1f, 0f), floatArrayOf(1f, 1f), floatArrayOf(0f, 1f),
                     floatArrayOf(0f, 0f, -1f),
                 )
             }
 
-            // ---- 카세트 껍질 테두리(비스듬한 턱) — 데크 앞면에서 카세트 앞면으로 올라간다 ----
-            // 이 턱이 있어 기울였을 때 카세트의 두께가 한 겹으로 드러난다 (사진의 투명 껍질 테두리와 같은 자리)
-            val bevelTop = floatArrayOf(0.30f, 0.265f, 0.230f, 1f)     // 빛을 받는 위쪽
-            val bevelBot = floatArrayOf(0.17f, 0.150f, 0.130f, 1f)     // 그늘지는 아래쪽
-            add(Group(0, 0, -1, true, bevelTop, false)) {   // 위
+            // ---- 카세트 홈 — 데크 앞면(z=0)에서 홈 바닥(z=CZ0)으로 들어가는 네 벽 ----
+            // 어두운 건메탈 한 겹. 라벨 앞을 가로지르는 벽이 없어, 어떤 각도에서도 글자를 가리지 않는다.
+            val homeCol = floatArrayOf(0.09f, 0.085f, 0.08f, 1f)
+            add(Group(0, 0, TEX_METAL, true, homeCol, false)) {   // 위 (홈 안쪽을 내려다보는 면)
                 quad(
-                    floatArrayOf(x(BAY_X0), y(BAY_Y0), 0f), floatArrayOf(x(BAY_X1), y(BAY_Y0), 0f),
+                    floatArrayOf(x(CASS_X0), y(CASS_Y0), 0f), floatArrayOf(x(CASS_X1), y(CASS_Y0), 0f),
                     floatArrayOf(x(CASS_X1), y(CASS_Y0), CZ0), floatArrayOf(x(CASS_X0), y(CASS_Y0), CZ0),
                     floatArrayOf(0f, 0f), floatArrayOf(1f, 0f), floatArrayOf(1f, 1f), floatArrayOf(0f, 1f),
-                    floatArrayOf(0f, 0.9f, 0.45f),
+                    floatArrayOf(0f, -1f, 0f),
                 )
             }
-            add(Group(0, 0, -1, true, bevelBot, false)) {   // 아래
+            add(Group(0, 0, TEX_METAL, true, homeCol, false)) {   // 아래
                 quad(
-                    floatArrayOf(x(BAY_X0), y(BAY_Y1), 0f), floatArrayOf(x(BAY_X1), y(BAY_Y1), 0f),
-                    floatArrayOf(x(CASS_X1), y(CASS_Y1), CZ0), floatArrayOf(x(CASS_X0), y(CASS_Y1), CZ0),
+                    floatArrayOf(x(CASS_X0), y(CASS_Y1), CZ0), floatArrayOf(x(CASS_X1), y(CASS_Y1), CZ0),
+                    floatArrayOf(x(CASS_X1), y(CASS_Y1), 0f), floatArrayOf(x(CASS_X0), y(CASS_Y1), 0f),
                     floatArrayOf(0f, 0f), floatArrayOf(1f, 0f), floatArrayOf(1f, 1f), floatArrayOf(0f, 1f),
-                    floatArrayOf(0f, -0.9f, 0.45f),
+                    floatArrayOf(0f, 1f, 0f),
                 )
             }
-            add(Group(0, 0, -1, true, floatArrayOf(0.24f, 0.215f, 0.190f, 1f), false)) {   // 왼
+            add(Group(0, 0, TEX_METAL, true, homeCol, false)) {   // 왼
                 quad(
-                    floatArrayOf(x(BAY_X0), y(BAY_Y0), 0f), floatArrayOf(x(BAY_X0), y(BAY_Y1), 0f),
-                    floatArrayOf(x(CASS_X0), y(CASS_Y1), CZ0), floatArrayOf(x(CASS_X0), y(CASS_Y0), CZ0),
+                    floatArrayOf(x(CASS_X0), y(CASS_Y0), CZ0), floatArrayOf(x(CASS_X0), y(CASS_Y1), CZ0),
+                    floatArrayOf(x(CASS_X0), y(CASS_Y1), 0f), floatArrayOf(x(CASS_X0), y(CASS_Y0), 0f),
                     floatArrayOf(0f, 0f), floatArrayOf(1f, 0f), floatArrayOf(1f, 1f), floatArrayOf(0f, 1f),
-                    floatArrayOf(-0.9f, 0f, 0.45f),
+                    floatArrayOf(1f, 0f, 0f),
                 )
             }
-            add(Group(0, 0, -1, true, floatArrayOf(0.38f, 0.340f, 0.295f, 1f), false)) {   // 오른
+            add(Group(0, 0, TEX_METAL, true, homeCol, false)) {   // 오른
                 quad(
-                    floatArrayOf(x(BAY_X1), y(BAY_Y0), 0f), floatArrayOf(x(BAY_X1), y(BAY_Y1), 0f),
+                    floatArrayOf(x(CASS_X1), y(CASS_Y0), 0f), floatArrayOf(x(CASS_X1), y(CASS_Y1), 0f),
                     floatArrayOf(x(CASS_X1), y(CASS_Y1), CZ0), floatArrayOf(x(CASS_X1), y(CASS_Y0), CZ0),
                     floatArrayOf(0f, 0f), floatArrayOf(1f, 0f), floatArrayOf(1f, 1f), floatArrayOf(0f, 1f),
-                    floatArrayOf(0.9f, 0f, 0.45f),
+                    floatArrayOf(-1f, 0f, 0f),
                 )
             }
 
-            // ---- 카세트 몸체 — 실제 테이프처럼 50단위(약 5mm) 두께 ----
-            // 테두리 턱 위로 살짝 올라앉아, 기울이면 껍질 옆면까지 함께 보인다.
+            // ---- 카세트 몸체 — 홈 안에 통째로 앉은 실제 테이프, 50단위(약 5mm) 두께 ----
+            // 앞면(라벨 포함)이 데크 앞면보다 10단위 들어가 있고, 기울이면 껍질 옆면까지 함께 보인다.
             val cz = CZ0
             val cassetteBack = cz - THICK
             val plastic = floatArrayOf(0.215f, 0.185f, 0.160f, 1f)   // 연기빛 반투명 껍질
@@ -760,18 +916,19 @@ class Deck3DView(context: Context) : GLSurfaceView(context) {
             }
 
             // ---- 테이프 (우물 안 실제 깊이) ----
+            // 릴은 알약 창 안쪽에서만 그린다 (clip) — 창 밖으로 삐져나와 깨지는 일이 없다
             add(Group(0, 0, TEX_PACK, false, floatArrayOf(1f, 1f, 1f, 1f), true, 1,
-                floatArrayOf(x(REEL_X0), y(REEL_Y), wellBack + 10f))) {
+                floatArrayOf(x(REEL_X0), y(REEL_Y), wellBack + 10f), clip = true)) {
                 discQuad(v, x(REEL_X0), y(REEL_Y), wellBack + 10f, 120f)
             }
             add(Group(0, 0, TEX_PACK, false, floatArrayOf(1f, 1f, 1f, 1f), true, 2,
-                floatArrayOf(x(REEL_X1), y(REEL_Y), wellBack + 10f))) {
+                floatArrayOf(x(REEL_X1), y(REEL_Y), wellBack + 10f), clip = true)) {
                 discQuad(v, x(REEL_X1), y(REEL_Y), wellBack + 10f, 120f)
             }
-            add(Group(0, 0, TEX_HUB_L, false, floatArrayOf(1f, 1f, 1f, 1f), true, 1)) {
+            add(Group(0, 0, TEX_HUB_L, false, floatArrayOf(1f, 1f, 1f, 1f), true, 1, clip = true)) {
                 discQuad(v, x(REEL_X0), y(REEL_Y), wellBack + 10.6f, HUB_R)
             }
-            add(Group(0, 0, TEX_HUB_R, false, floatArrayOf(1f, 1f, 1f, 1f), true, 2)) {
+            add(Group(0, 0, TEX_HUB_R, false, floatArrayOf(1f, 1f, 1f, 1f), true, 2, clip = true)) {
                 discQuad(v, x(REEL_X1), y(REEL_Y), wellBack + 10.6f, HUB_R)
             }
 
@@ -898,19 +1055,20 @@ class Deck3DView(context: Context) : GLSurfaceView(context) {
         const val W = 941f
         const val H = 1672f
 
-        // 카세트 몸체 — 사진 속 껍질 테두리. 앞면 판은 이보다 1.5단위 작게 뚫어 이음매를 감춘다
+        /** 사진(941×1672) 위·아래로 더 이어 붙이는 금속 — 화면 끝까지 하나의 데크로 채운다 */
+        const val DECK_Y0 = -260f
+        const val DECK_Y1 = H + 260f
+        /** 연장 금속 길이(사진 단위)와 그 텍스처 줄 수 */
+        const val SKIRT_LEN = 260f
+        const val SKIRT_ROWS = 96
+
+        // 카세트 몸체 — 라벨까지 통째로 홈 안에 앉는다 (사진 실측: 도어·라벨 포함 영역)
         const val CASS_X0 = 88f
         const val CASS_X1 = 852f
-        const val CASS_Y0 = 446f
-        const val CASS_Y1 = 812f
-        /** 카세트 껍질의 비스듬한 테두리 폭 — 데크 앞면에서 카세트 앞면으로 올라간다 */
-        const val BEVEL = 16f
-        const val BAY_X0 = CASS_X0 - BEVEL
-        const val BAY_X1 = CASS_X1 + BEVEL
-        const val BAY_Y0 = CASS_Y0 - BEVEL
-        const val BAY_Y1 = CASS_Y1 + BEVEL
-        /** 카세트 앞면의 z — 데크 앞면보다 살짝 올라앉아 기울면 두께가 보인다 */
-        const val CZ0 = 14f
+        const val CASS_Y0 = 395f
+        const val CASS_Y1 = 820f
+        /** 카세트 앞면의 z — 데크 앞면(z=0)보다 10단위 들어간 홈 안 (라벨 글자를 가리는 벽이 없다) */
+        const val CZ0 = -10f
         /** 카세트 껍질 두께 — 사진 단위 50 ≈ 실제 5mm */
         const val THICK = 50f
         // 테이프 창 — 사진(deck_base.jpg)에서 잰 값. 끝 반지름 = 높이의 절반(알약 모양)

@@ -100,6 +100,27 @@ class DeckFaceTest {
         assertTrue("카운터 칸만: $r", r.left >= 330 && r.right <= 612 && r.top >= 1020 && r.bottom <= 1112)
     }
 
+    /**
+     * 위 건반 글자가 버튼 폭 안에 100% 들어간다 — `PORTRAIT LOCK` 의 K 가 잘리지 않는다.
+     * (예전에는 고정 크기·고정 자간으로 그려 버튼 오른쪽 밖으로 나갔다)
+     */
+    @Test
+    fun topKeyLabelsFitInsideTheirButton() {
+        val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+            typeface = android.graphics.Typeface.create(android.graphics.Typeface.SANS_SERIF, android.graphics.Typeface.NORMAL)
+        }
+        val avail = KEY_PL.w - 38f - 18f          // LED 오른쪽 ~ 버튼 오른쪽 여백
+        for (label in listOf("PORTRAIT LOCK", "BACKGROUND", "FULL SCREEN", "REPEAT ALL")) {
+            paint.textSize = TOP_KEY_TEXT
+            val widths = FloatArray(label.length) { paint.measureText(label[it].toString()) }
+            val (size, track) = DeckFace.fitLabel(widths, TOP_KEY_TEXT, TOP_KEY_TEXT * 0.2f, avail)
+            paint.textSize = size
+            val ws = FloatArray(label.length) { paint.measureText(label[it].toString()) }
+            val total = ws.sum() + track * (label.length - 1)
+            assertTrue("$label 폭 $total > $avail", total <= avail * 0.995f + 0.01f)
+        }
+    }
+
     @Test
     fun bakesOtherStates() {
         val ctx = org.robolectric.RuntimeEnvironment.getApplication()
